@@ -1,16 +1,26 @@
 {
-  "name": "@touranki/server",
-  "version": "0.0.0",
+  "name": "@hustcateam/server",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --project tsconfig.json --noEmit",
-    "test": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts",
+    "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
-    "@touranki/domain": "workspace:*",
-    "@touranki/protocol": "workspace:*"
+    "@hustcateam/domain": "0.1.0",
+    "@hustcateam/protocol": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.4.1",
+    "tsx": "4.23.13",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "pnpm@11.3.0",
+  "engines": {
+    "node": ">=22.12 <27"
   }
 }

@@ -1,12 +1,12 @@
 import { createServer, type Server } from "node:http";
 import { pathToFileURL } from "node:url";
 
-import { describeAuthority } from "@touranki/domain";
+import { describeAuthority } from "@hustcateam/domain";
 import {
   PROTOCOL_VERSION,
   SYSTEM_ENDPOINT,
   type SystemStatusDto,
-} from "@touranki/protocol";
+} from "@hustcateam/protocol";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;

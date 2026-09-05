@@ -1,0 +1,19 @@
+schema_version: 1
+updated_at: "2026-09-05"
+repository: "HustCAteam/touranki-server"
+overall_status: active
+current_focus:
+  task_id: NET-001
+  status: blocked
+  summary: "实现服务端权威房间、重连和操作序号。"
+  blocked_by: ["ENG-002", "GAME-001"]
+  next_action: "等待 core 提供隐藏信息投影和最小可玩回合。"
+verified:
+  - check: system_handshake
+    command: "pnpm test"
+    result: pass
+  - check: private_core_packages
+    scope: "@hustcateam/domain@0.1.0 and @hustcateam/protocol@0.1.0"
+    result: installed_and_typechecked
+known_limits:
+  - "当前仅实现无状态系统握手，不是在线房间服务。"

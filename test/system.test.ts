@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isSystemStatusDto, SYSTEM_ENDPOINT } from "@touranki/protocol";
+import { isSystemStatusDto, SYSTEM_ENDPOINT } from "@hustcateam/protocol";
 
 import { routeAuthorityRequest } from "../src/index.ts";
 
