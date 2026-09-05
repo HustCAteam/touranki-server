@@ -11,8 +11,8 @@
     "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
-    "@hustcateam/domain": "0.1.0",
-    "@hustcateam/protocol": "0.1.0"
+    "@hustcateam/domain": "0.2.0",
+    "@hustcateam/protocol": "0.2.0"
   },
   "devDependencies": {
     "@types/node": "26.4.1",

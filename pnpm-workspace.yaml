@@ -1,5 +1,5 @@
 allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
-  - '@hustcateam/domain@0.1.0'
-  - '@hustcateam/protocol@0.1.0'
+  - '@hustcateam/domain@0.2.0'
+  - '@hustcateam/protocol@0.2.0'

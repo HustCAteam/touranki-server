@@ -1,5 +1,6 @@
 import { createServer, type Server } from "node:http";
 import { pathToFileURL } from "node:url";
+import { createDemoHandler } from "./demo.ts";
 
 import { describeAuthority } from "@hustcateam/domain";
 import {
@@ -42,8 +43,13 @@ export function routeAuthorityRequest(method: string | undefined, url: string | 
   };
 }
 
-export function createAuthorityServer(): Server {
+export function createAuthorityServer(options: Parameters<typeof createDemoHandler>[0] = {}): Server {
+  const demo = createDemoHandler(options);
   return createServer((request, response) => {
+    if (request.url?.startsWith("/api/demo/")) {
+      void demo(request, response);
+      return;
+    }
     const routed = routeAuthorityRequest(request.method, request.url);
     response.writeHead(routed.status, routed.headers);
     response.end(routed.body);

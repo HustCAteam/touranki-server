@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@hustcateam/domain':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.0
+        version: 0.2.0
       '@hustcateam/protocol':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.0
+        version: 0.2.0
     devDependencies:
       '@types/node':
         specifier: 26.4.1
@@ -183,11 +183,11 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@hustcateam/domain@0.1.0':
-    resolution: {integrity: sha512-eBekleJKmrB1oxpnW3vOMgyAkV0UmJQayOVfMAXyf0J9/Jz0R6COtK51CE2ZtN9jeetLuLqB90dhlC22t+Yesg==, tarball: https://npm.pkg.github.com/download/@hustcateam/domain/0.1.0/dd74aa1ff34bbe296208c9d5c94130d70ceac699}
+  '@hustcateam/domain@0.2.0':
+    resolution: {integrity: sha512-qFkmdB7JtTxyFpBindj0vjagytv8qMiS91chfmUbfT3iS60RHEYKOiZDjMm4heRddKycR+mtygv74aK2z3Zn5A==, tarball: https://npm.pkg.github.com/download/@hustcateam/domain/0.2.0/16f5a00225a313603b0665db6209f45fd79f6d1f}
 
-  '@hustcateam/protocol@0.1.0':
-    resolution: {integrity: sha512-VZEr8OTlM0HFl30qBOKR/xRMRL8SbfAC8XUsFKuc3LNrNhgbgq4rc6IMdfNctyVg/c7ZSsLYKYR/4lOKG7RvYA==, tarball: https://npm.pkg.github.com/download/@hustcateam/protocol/0.1.0/2f8ab6e844fc7c81ee018c67384f7e94020f08eb}
+  '@hustcateam/protocol@0.2.0':
+    resolution: {integrity: sha512-mIk/i+MEdVPjBQD8CEqQQOoW0G7MwaQbCnCEybMRX1qcfFyPR/ynbZIDKgrCTI3gRPZx7Kf4au0Fn6SBvlPilg==, tarball: https://npm.pkg.github.com/download/@hustcateam/protocol/0.2.0/4bd157137281b6d4dd0f1dc7ce62e888e5995c5d}
 
   '@types/node@26.4.1':
     resolution: {integrity: sha512-k97ENvZWtvA6yqz5/FS6a7duDgOPEeOQOc2iKS/nY6mX6qJUKtLnWzQS+Xj6tXweyj6ZcTAK2Qecetnvi9nCLA==}
@@ -415,9 +415,11 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@hustcateam/domain@0.1.0': {}
+  '@hustcateam/domain@0.2.0':
+    dependencies:
+      '@hustcateam/protocol': 0.2.0
 
-  '@hustcateam/protocol@0.1.0': {}
+  '@hustcateam/protocol@0.2.0': {}
 
   '@types/node@26.4.1':
     dependencies:
