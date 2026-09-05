@@ -16,8 +16,7 @@ verified:
     scope: "@hustcateam/domain@0.1.0 and @hustcateam/protocol@0.1.0"
     result: installed_and_typechecked
   - check: github_actions
-    result: blocked
-    note: "等待在 domain/protocol Package settings 中授予 touranki-server Actions read access。"
+    result: pass
+    note: "已验证 GitHub Actions 可通过 GITHUB_TOKEN 读取 domain/protocol 私有包。"
 known_limits:
   - "当前仅实现无状态系统握手，不是在线房间服务。"
-  - "首次远端 CI 因私有包 Actions 权限未授权而返回 403；本地私有包安装与测试已通过。"
