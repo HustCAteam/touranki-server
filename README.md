@@ -401,7 +401,7 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | OPEN-5 | 对局持久化（Server 是否提供落盘 Store） | 待定 |
 | OPEN-9 | 正式账号体系（替代游客 token） | 待定 |
 | OPEN-10 | 房间规则：准备流程、回合计时、掉线宽限 / 认输语义 | 待定 |
-| OPEN-11 | 观战与回放通道 | 待定 |
+| OPEN-11 | 观战与回放通道 | 待定；Core 协议已预留观战查询语义（`state` 的 `viewer` 非对局玩家时仅返回公开信息，见 Core README 4.9） |
 
 > 其余项目级待定项见 `.pi/agent/AGENTS.md` 第八节。本文件新增的未决协议细节也登记到上表（编号沿用 OPEN 序列）。
 
