@@ -5,6 +5,10 @@
 > 本 README 是 **Server ↔ 前端调用约定**的唯一真源；任何协议变更必须先改本文件、再改代码（见 `.pi/agent/AGENTS.md` 与 `.pi/skills/touranki-format.md`）。
 >
 > 版本：v1（frontend_protocol = 1）· 2026-09-13 初稿
+>
+> 实现状态（2026-09-18）：REST + WebSocket v1 已落地 —— `internal/{config,session,room,httpapi,ws}` 与 `cmd/touranki-server`，
+> 隐藏信息分发由端到端测试守护（`cmd/touranki-server/main_test.go` 走真 HTTP + 真 WebSocket + 真 Core）。
+> Core 仍通过 `replace touranki-core => ../touranki-core` 接入（OPEN-1 未定）。
 
 ---
 
@@ -60,25 +64,27 @@ resp, err := core.Handle(ctx, req)
 
 ---
 
-## 3. 仓库结构（规划）
+## 3. 仓库结构
 
 ```
 touranki-server/
-├── go.mod                        # module 路径与 Core 引用方式见 AGENTS.md OPEN-1
+├── go.mod                        # module touranki-server；require + replace touranki-core => ../touranki-core（OPEN-1）
 ├── cmd/
 │   └── touranki-server/
-│       └── main.go               # 组装：配置、日志、Core、HTTP/WS 服务
+│       ├── main.go               # 组装：配置、日志、Core、房间、HTTP/WS 服务与优雅停机
+│       └── main_test.go          # 端到端验收：真 HTTP + 真 WebSocket + 真 Core
 ├── internal/
-│   ├── config/                   # 配置读取（环境变量）
-│   ├── httpapi/                  # REST 处理器、响应封装、中间件（鉴权 / 日志）
-│   ├── ws/                       # WebSocket 握手、会话、消息编解码、心跳
-│   ├── room/                     # 房间模型与生命周期、Core 调用与结果分发
-│   └── session/                  # 玩家会话与 token
-├── testdata/                     # HTTP / WS 黄金用例
+│   ├── api/                      # 前端协议 DTO（信封、错误码、房间快照、WS 消息）
+│   ├── config/                   # 配置读取（环境变量 + 来源白名单判断）
+│   ├── httpapi/                  # REST 处理器、响应封装、中间件（鉴权 / CORS / 日志）
+│   ├── ws/                       # WebSocket 握手、鉴权、心跳、连接注册与投递
+│   ├── room/                     # 房间生命周期、Core 调用（含 panic 兜底）与按收件人分发
+│   └── session/                  # 游客会话、token 与在线状态
 └── README.md                     # 本文件：Server 协议真源
 ```
 
-> 目录是规划，调整时同步更新本节的「结构与模块划分」。包职责、命名等编码细节遵守 `.pi/skills/touranki-format.md`。
+> Core 的黄金用例在 `touranki-core/test/scenarios/`；本仓不重复固化 Core 的规则输出，
+> 只测「Server 自己的契约」：信封、鉴权、错误码映射、分发可见性与重连补齐。
 
 ---
 
@@ -136,6 +142,8 @@ touranki-server/
 | POST | `/api/v1/rooms/{room_id}/start` | 房主 | 开始对局（Server 调 Core `create` + `start`） |
 | GET | `/api/v1/rooms/{room_id}/state?since_seq=` | 是（房间成员） | 全量状态 + 自己可见的增量事件，见 5.4 |
 | WS | `/api/v1/ws` | `auth` 消息 | 实时通道，见 6 节 |
+
+`GET /api/v1/rooms` 的 `data` 形状为 `{"rooms": [...]}`（无房间时 `[]`）；列表只含 `waiting` 且 `is_public` 的房间，按创建时间升序。其余接口的 `data` 就是各自定义的对象。
 
 ### 5.1 创建会话
 
@@ -378,9 +386,22 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 ## 11. 开发、配置与测试
 
 - Go 版本与 Core 保持一致（当前 go 1.27）；
-- Core 引用：`go.mod` 中 `require` + `replace touranki-core => ../touranki-core`（最终方式见 AGENTS.md OPEN-1）；
+- Core 引用：`go.mod` 中 `require` + `replace touranki-core => ../touranki-core`（最终方式见 AGENTS.md OPEN-1）；两个仓必须并排放在同一目录；
 - 启动：`go run ./cmd/touranki-server`；
-- 检查：`gofmt -l .`（应为空）、`go vet ./...`、`go test ./...`，并发相关加 `-race`。
+- 检查：`gofmt -l .`（应为空）、`go vet ./...`、`go test -race ./...`；
+- 端到端验收（真 HTTP + 真 WebSocket + 真 Core）：`go test -v -run TestFullGameOverRealSockets ./cmd/touranki-server/`；
+- 本机冒烟：启动后 `curl -s localhost:8080/healthz` 应返回 `{"status":"ok"}`，`curl -s localhost:8080/api/v1/version` 应返回 `frontend_protocol` 与 `core_protocol`；
+- 请求体上限 1 MiB，超限返回 400 `BAD_MESSAGE`（与其它格式错误一致，便于前端统一处理）。
+
+实现细节中 README 未规定、由代码固定的选择：
+
+| 位置 | 选择 |
+| :--- | :--- |
+| 未知路径 / 方法不符 | 未知路径 404、已知路径的错误方法 405，两者都用 `BAD_MESSAGE` 信封 |
+| `INTERNAL` | HTTP 层把消息统一替换为「服务器内部错误」，真实原因只进日志（§9.1 不透传细节） |
+| `POST /api/v1/rooms` 的 `ruleset` | 只校验它是 JSON 对象，字节原样透传；缺省或 `null` 时补齐为 `{}`（Core 对缺失 ruleset 会 panic） |
+| 离开房间（OPEN-10） | 未开局：移除席位、重排座位、房主移交、空房删除；进行中：只标记离线并保留席位 |
+| 每位玩家的连接 | 同时只保留一条实时连接，新连接顶掉旧连接（§6.2） |
 
 环境变量（v1 初始化值）：
 
@@ -400,7 +421,7 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | OPEN-1 | Core 的 module 接入方式（replace / 发布路径） | 待定 |
 | OPEN-5 | 对局持久化（Server 是否提供落盘 Store） | 待定 |
 | OPEN-9 | 正式账号体系（替代游客 token） | 待定 |
-| OPEN-10 | 房间规则：准备流程、回合计时、掉线宽限 / 认输语义 | 待定 |
+| OPEN-10 | 房间规则：准备流程、回合计时、掉线宽限 / 认输语义 | 部分落地：v1 的离开语义已固定（见 §11 表），准备流程 / 计时 / 认输仍待定 |
 | OPEN-11 | 观战与回放通道 | 待定；Core 协议已预留观战查询语义（`state` 的 `viewer` 非对局玩家时仅返回公开信息，见 Core README 4.9） |
 
 > 其余项目级待定项见 `.pi/agent/AGENTS.md` 第八节。本文件新增的未决协议细节也登记到上表（编号沿用 OPEN 序列）。
@@ -412,3 +433,4 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | 版本 | 日期 | 变更 | 作者 |
 | :---: | :---: | :--- | :---: |
 | v0.1 | 2026-09-13 | 初稿：定位边界、Core 调用约定、HTTP / WS 协议、分发与隐私规则、错误码、版本策略 | 一撮灰 |
+| v0.2 | 2026-09-18 | 落地 v1 实现：新增 `internal/{api,config,session,room,httpapi,ws}` 与 `cmd/touranki-server`；补 §3 实际结构、§11 验收命令与未定项选择 | Nakanomk |
