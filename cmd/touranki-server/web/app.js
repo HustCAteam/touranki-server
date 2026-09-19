@@ -13,7 +13,8 @@ const S = {
   players: [],         // [{name, token, id, ws, state, private, pending, online, error}]
   events: [],          // 合并后的事件日志（按到达顺序）
   eventIndex: new Map(),// 事件去重键 → 日志条目
-  showAll: true,
+  showAll: false,   // 默认关闭：只显示当前需要行动者的私有信息（热座玩法）；勾选后全知（调试）
+  hint: '',         // 输入没填全时的提示（不发送请求）
   requestSeq: 1,
   roles: new Map(),    // player_id → 本地已知的身份卡（本人视角 / 公开状态）
   reconnect: new Map(),// playerIndex → 重连定时器
@@ -209,6 +210,8 @@ function playerAction(action, promptID) {
 // ---------------------------------------------------------------- 渲染
 
 function render() {
+  const toggle = $('#toggle-all');
+  if (toggle && toggle.checked !== S.showAll) toggle.checked = S.showAll;
   renderStatus();
   renderBoard();
   renderPlayers();
@@ -226,6 +229,22 @@ function playerByID(id) {
   return S.players.find((player) => player.id === id) || null;
 }
 
+// actingPlayer 返回当前需要行动的人：有待回应询问的人，否则是回合玩家。
+function actingPlayer() {
+  const state = stateOf();
+  return S.players.find((player) => player.pending) || playerByID(state?.turn?.player) || null;
+}
+
+// visibleTo 报告某玩家的私有信息此刻是否可见。
+//
+// 规则：勾了「全知视角」则全可见（调试）；否则只看得到当前需要行动的那个人 ——
+// 热座玩法下键盘就在他手上，其他人只显示公开信息（HP 上限也属于私有信息，见 Core DESIGN 9）。
+function visibleTo(playerID) {
+  if (S.showAll) return true;
+  const acting = actingPlayer();
+  return !!acting && acting.id === playerID;
+}
+
 // hpText 显示「当前 HP / 上限」。
 //
 // 上限来源优先级：公开状态里的 hp（角色已公开时服务端会给）→ 本地已知的身份卡
@@ -234,9 +253,8 @@ function hpText(state, playerID) {
   const row = (state?.players || []).find((item) => item.id === playerID);
   if (!row) return '?';
   let max = row.hp;
-  if (max === null || max === undefined) {
-    const player = playerByID(playerID);
-    const roleCard = player?.private?.role_card || (S.showAll ? S.roles.get(playerID) : null);
+  if ((max === null || max === undefined) && visibleTo(playerID)) {
+    const roleCard = playerByID(playerID)?.private?.role_card || S.roles.get(playerID);
     if (roleCard) max = roleCard.hp;
   }
   if (max === null || max === undefined) return `? - ${row.damage}`;
@@ -303,11 +321,15 @@ function renderPlayers() {
   clear(table);
   const state = stateOf();
   if (!state) return;
+  // 谁需要行动（回合玩家或待回应者）→ 关闭全知视角时，只有这个人的私有信息可见。
+  const acting = actingPlayer();
+  const actingVisible = (playerID) => S.showAll || (acting && acting.id === playerID);
   table.append(node('tr', {}, ['座位', '玩家', '状态', '位置', 'HP', '身份', '装备', '私有信息'].map((head) => node('th', {}, head))));
 
   for (const [index, slot] of (state.players || []).entries()) {
     const player = S.players.find((item) => item.id === slot.id) || { name: slot.id };
     const privateInfo = player.private || {};
+    const visible = actingVisible(slot.id);
     const roleCard = privateInfo.role_card;
     const place = (state.board?.places || []).find((item) => item.slot === slot.slot);
     const abilities = (privateInfo.abilities || []).map((ability) => node('span', {
@@ -323,9 +345,9 @@ function renderPlayers() {
       node('td', {}, `${slot.id === state.turn?.player ? '行动中 ' : ''}${slot.revealed ? '已公开' : '未公开'}`),
       node('td', {}, place ? place.name : '（未落位）'),
       node('td', {}, hpText(state, slot.id)),
-      node('td', {}, S.showAll || slot.revealed ? roleLabel(roleCard || slot.role) : (slot.role ? roleLabel(slot.role) : '？')),
+      node('td', {}, slot.role ? roleLabel(slot.role) : visible && roleCard ? roleLabel(roleCard) : '？'),
       node('td', {}, (slot.equipment || []).join('、') || '—'),
-      node('td', {}, S.showAll ? node('div', {}, abilities, klein) : '—'),
+      node('td', {}, visible ? node('div', {}, abilities, klein) : '—'),
     ));
   }
 }
@@ -363,10 +385,24 @@ function renderActions() {
 
   const step = state.turn.step;
   const controls = [];
+  if (S.hint) controls.push(node('div', { class: 'warn' }, S.hint));
 
   if (step === 'move') {
     controls.push(node('button', { onclick: () => send(turner, { type: 'move', mode: 'dice' }) }, '掷骰移动'));
-    controls.push(node('button', { onclick: () => send(turner, { type: 'move', mode: 'adjacent' }) }, '相邻移动（需能力）'));
+    const slots = (state.board?.places || []).map((place) =>
+      node('option', { value: place.slot }, `${place.slot} ${place.name}`));
+    controls.push(node('div', { class: 'row' },
+      node('span', { class: 'hint' }, '相邻移动（需能力，可跨射程）：'),
+      node('select', { id: 'adj-slot' }, node('option', { value: '' }, '（选择场所格）'), slots),
+      node('button', {
+        onclick: () => {
+          const slot = document.getElementById('adj-slot')?.value || '';
+          if (slot === '') { S.hint = '先选择相邻移动的目的地格'; render(); return; }
+          S.hint = '';
+          send(turner, { type: 'move', mode: 'adjacent', slot: Number(slot) });
+        },
+      }, '移动'),
+    ));
   }
 
   if (step === 'area') {
@@ -387,7 +423,11 @@ function renderActions() {
       ` ${target.label}`));
     controls.push(node('div', { class: 'row' }, boxes));
     controls.push(node('button', {
-      onclick: () => send(turner, { type: 'attack', targets: [...selected] }),
+      onclick: () => {
+        if (selected.size === 0) { S.hint = '先勾选至少一名目标再攻击（射程由服务端判定）'; render(); return; }
+        S.hint = '';
+        send(turner, { type: 'attack', targets: [...selected] });
+      },
     }, '攻击选中目标'));
   }
 
@@ -408,10 +448,23 @@ function renderActions() {
   box.append(node('div', { class: 'row' }, controls));
 }
 
+// requireTarget 取出下拉里选中的目标；没选就把提示写进 S.hint 并返回 null。
+function requireTarget(id, what) {
+  const value = document.getElementById(id)?.value || '';
+  if (value === '') {
+    S.hint = `先选择${what}`;
+    render();
+    return null;
+  }
+  S.hint = '';
+  return value;
+}
+
 // buildAreaControls 按「所在场所」给出该场所能做哪些区域动作（参数的合法组合见 Core 引擎）。
 function buildAreaControls(place, others, turner, state) {
   if (!place) return [node('span', { class: 'hint' }, '尚未落位：先移动')];
   const controls = [];
+  if (S.hint) controls.push(node('div', { class: 'warn' }, S.hint));
   const targetSelect = (id) => node('select', { id },
     node('option', { value: '' }, '（选择目标）'),
     others.map((other) => node('option', { value: other.value }, other.label)));
@@ -431,7 +484,10 @@ function buildAreaControls(place, others, turner, state) {
         node('span', { class: 'hint' }, '人类村落：抽命莲寺卡并交给目标'),
         targetSelect('hv-target'),
         node('button', {
-          onclick: () => send(turner, { type: 'area', place: 'human_village', deck: 'kleinji', target: $('#hv-target').value }),
+          onclick: () => {
+            const target = requireTarget('hv-target', '一名目标');
+            if (target) send(turner, { type: 'area', place: 'human_village', deck: 'kleinji', target });
+          },
         }, '执行'),
       ));
       break;
@@ -440,7 +496,10 @@ function buildAreaControls(place, others, turner, state) {
         node('span', { class: 'hint' }, '命莲寺：抽一张命莲寺卡并交给目标'),
         targetSelect('kj-target'),
         node('button', {
-          onclick: () => send(turner, { type: 'area', place: 'kleinji', target: $('#kj-target').value }),
+          onclick: () => {
+            const target = requireTarget('kj-target', '一名目标');
+            if (target) send(turner, { type: 'area', place: 'kleinji', target });
+          },
         }, '执行'),
       ));
       break;
@@ -448,8 +507,18 @@ function buildAreaControls(place, others, turner, state) {
       controls.push(node('div', { class: 'row' },
         node('span', { class: 'hint' }, '永远亭：'),
         targetSelect('ei-target'),
-        node('button', { onclick: () => send(turner, { type: 'area', place: 'eientei', target: $('#ei-target').value, mode: 'damage' }) }, '造成 2 点伤害'),
-        node('button', { onclick: () => send(turner, { type: 'area', place: 'eientei', target: $('#ei-target').value, mode: 'heal' }) }, '回复 1 点'),
+        node('button', {
+          onclick: () => {
+            const target = requireTarget('ei-target', '一名目标');
+            if (target) send(turner, { type: 'area', place: 'eientei', target, mode: 'damage' });
+          },
+        }, '造成 2 点伤害'),
+        node('button', {
+          onclick: () => {
+            const target = requireTarget('ei-target', '一名目标');
+            if (target) send(turner, { type: 'area', place: 'eientei', target, mode: 'heal' });
+          },
+        }, '回复 1 点'),
       ));
       break;
     case 'magic_forest': {
@@ -502,7 +571,11 @@ function renderLog() {
 // ---------------------------------------------------------------- 交互
 
 $('#setup-start').addEventListener('click', setupGame);
-$('#toggle-all').addEventListener('change', (event) => { S.showAll = event.target.checked; render(); });
+$('#toggle-all').addEventListener('change', (event) => {
+  S.showAll = event.target.checked;
+  S.hint = '';
+  render();
+});
 
 setInterval(() => {
   const element = $('#deadline');
