@@ -1,9 +1,18 @@
 package room
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"go.uber.org/zap"
+
+	"touranki-server/internal/session"
 )
 
 // 本文件验收「回合超时替玩家代打」的候选动作与失败策略。
@@ -12,24 +21,25 @@ import (
 // Core 会拒绝 pass；代打失败却照样记了玩家一次超时，连续几轮就把玩家判认输 ——
 // 相当于「因为服务器不会打，判玩家输」。现在改为依次尝试候选动作，只有真正打出动作才记超时。
 
-// TestAutoActionsAttackStepListsAttackFallbacks 覆盖攻击步骤的候选：先放弃，再逐个攻击其他存活玩家。
+// TestAutoActionsAttackStepListsAttackFallbacks 覆盖攻击步骤的候选：
+// pass → 逐个合法目标 → 「射程内全体」（持有歌仙与动物时必须正好命中全体，单目标会被拒）。
 func TestAutoActionsAttackStepListsAttackFallbacks(t *testing.T) {
 	created := &room{
-		turnPlayer:   "p-1",
-		turnStep:     "attack",
-		alivePlayers: []string{"p-1", "p-2", "p-3"},
+		turnPlayer:         "p-1",
+		turnStep:           "attack",
+		legalAttackTargets: []string{"p-2", "p-3"},
 	}
 
 	actions := created.autoActions()
-	if len(actions) != 3 {
-		t.Fatalf("候选数 = %d, want 3（pass + 两个目标）：%v", len(actions), actions)
+	if len(actions) != 4 {
+		t.Fatalf("候选数 = %d, want 4（pass + 两个单目标 + 全体）：%v", len(actions), actions)
 	}
-	if got := string(actions[0]); got != `{"type":"pass"}` {
+	if got := canonicalJSON(t, actions[0]); got != `{"type":"pass"}` {
 		t.Errorf("第一个候选 = %s, want pass（能放弃就先放弃）", got)
 	}
 
 	targets := make(map[string]bool)
-	for _, action := range actions[1:] {
+	for _, action := range actions[1:3] {
 		var parsed struct {
 			Type    string   `json:"type"`
 			Targets []string `json:"targets"`
@@ -40,13 +50,13 @@ func TestAutoActionsAttackStepListsAttackFallbacks(t *testing.T) {
 		if parsed.Type != "attack" || len(parsed.Targets) != 1 {
 			t.Fatalf("候选 = %s, want 单目标 attack", action)
 		}
-		if parsed.Targets[0] == "p-1" {
-			t.Errorf("候选打到了行动者自己：%s", action)
-		}
 		targets[parsed.Targets[0]] = true
 	}
 	if !targets["p-2"] || !targets["p-3"] {
-		t.Errorf("目标集 = %v, want 含 p-2 与 p-3（跳过行动者自己）", targets)
+		t.Errorf("单目标候选 = %v, want 含 p-2 与 p-3", targets)
+	}
+	if got := canonicalJSON(t, actions[3]); got != `{"targets":["p-2","p-3"],"type":"attack"}` {
+		t.Errorf("最后一个候选 = %s, want 射程内全体 [p-2 p-3]", got)
 	}
 }
 
@@ -162,4 +172,234 @@ func canonicalJSON(t *testing.T, raw json.RawMessage) string {
 		t.Fatalf("marshal %v: %v", value, err)
 	}
 	return string(encoded)
+}
+
+// scriptedCore 是按脚本应答的假 Core：把某些 action.type 一律以 ILLEGAL_ACTION 拒绝。
+//
+// 用途：制造「第一个候选被 Core 拒绝、必须换下一个候选」的局面 —— 真 Core 只在
+// 「必须攻击」等规则情境下才会拒绝 pass，这类局面很难在房间层构造出来。
+type scriptedCore struct {
+	mu     sync.Mutex
+	seen   []string        // 收到的动作摘要序列
+	reject map[string]bool // action.type → 是否拒绝
+	// rejectShortAttack 模拟「歌仙与动物」：单目标攻击会被拒绝，只有正好命中全体才行。
+	rejectShortAttack bool
+	actors            []string // create 请求里的玩家 id（用于组装 state）
+}
+
+func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
+	var parsed struct {
+		RequestID string `json:"request_id"`
+		GameID    string `json:"game_id"`
+		Action    struct {
+			Type    string   `json:"type"`
+			Targets []string `json:"targets"`
+			Players []struct {
+				ID string `json:"id"`
+			} `json:"players"`
+		} `json:"action"`
+	}
+	if err := json.Unmarshal(req, &parsed); err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	c.seen = append(c.seen, parsed.Action.Type)
+	if parsed.Action.Type == "attack" && len(parsed.Action.Targets) == 1 {
+		c.seen[len(c.seen)-1] = "attack:1"
+	}
+	if parsed.Action.Type == "create" {
+		c.actors = c.actors[:0]
+		for _, player := range parsed.Action.Players {
+			c.actors = append(c.actors, player.ID)
+		}
+	}
+	reject := c.reject[parsed.Action.Type]
+	if c.rejectShortAttack && parsed.Action.Type == "attack" && len(parsed.Action.Targets) == 1 {
+		reject = true
+	}
+	state := c.state()
+	c.mu.Unlock()
+
+	if reject {
+		return []byte(fmt.Sprintf(
+			`{"protocol":1,"request_id":%q,"game_id":%q,"seq":0,"ok":false,"error":{"code":"ILLEGAL_ACTION","message":"rejected by script"}}`,
+			parsed.RequestID, parsed.GameID)), nil
+	}
+	return []byte(fmt.Sprintf(
+		`{"protocol":1,"request_id":%q,"game_id":%q,"seq":1,"ok":true,"state":%s,"pending":null,"events":[]}`,
+		parsed.RequestID, parsed.GameID, state)), nil
+}
+
+// state 组装一份「进行中」的状态（调用方需持有锁）。
+func (c *scriptedCore) state() json.RawMessage {
+	players := make([]string, 0, len(c.actors))
+	first := ""
+	for index, id := range c.actors {
+		players = append(players, fmt.Sprintf(`{"id":%q,"alive":true,"seat":%d}`, id, index))
+		if index == 0 {
+			first = id
+		}
+	}
+	// 合法攻击目标 = 除行动者自己以外的全部玩家（脚本里的「射程内全体」）。
+	legal := make([]string, 0, len(c.actors))
+	for index, id := range c.actors {
+		if index == 0 {
+			continue
+		}
+		legal = append(legal, fmt.Sprintf("%q", id))
+	}
+	return json.RawMessage(fmt.Sprintf(
+		`{"phase":"running","round":1,"turn":{"player":%q,"step":"move","extra_turns":0,"legal_attack_targets":[%s]},"players":[%s]}`,
+		first, strings.Join(legal, ","), strings.Join(players, ",")))
+}
+
+func (c *scriptedCore) actions() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.seen...)
+}
+
+// newScriptedFixture 用假 Core 建好一个「运行中」的 3 人房间（可控时钟、全员在线已准备）。
+func newScriptedFixture(t *testing.T, core coreEngine) (*Manager, []session.Session, string, *testClock) {
+	t.Helper()
+	sessions := session.NewStore()
+	clock := newTestClock()
+	counter := 0
+	manager := New(Options{
+		Sessions:       sessions,
+		Core:           core,
+		Logger:         zap.NewNop(),
+		Now:            clock.Now,
+		TurnTimeout:    30 * time.Second,
+		TimeoutStrikes: 3,
+		NewID: func(prefix string) string {
+			counter++
+			return prefix + "-s" + strconv.Itoa(counter)
+		},
+	})
+	manager.SetSink(&captureSink{})
+
+	players := make([]session.Session, 0, 3)
+	for index := range 3 {
+		created, err := sessions.Create("玩家" + strconv.Itoa(index+1))
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		sessions.SetOnline(created.PlayerID, true)
+		players = append(players, created)
+	}
+	seed := int64(1)
+	created, apiErr := manager.Create(players[0].PlayerID, "脚本房", 3, true, json.RawMessage(`{"mode":"normal"}`), &seed)
+	if apiErr != nil {
+		t.Fatalf("create room: %v", apiErr)
+	}
+	for _, player := range players[1:] {
+		if _, apiErr := manager.Join(created.RoomID, player.PlayerID); apiErr != nil {
+			t.Fatalf("join: %v", apiErr)
+		}
+	}
+	for _, player := range players {
+		if _, apiErr := manager.Ready(created.RoomID, player.PlayerID, true); apiErr != nil {
+			t.Fatalf("ready: %v", apiErr)
+		}
+	}
+	if _, apiErr := manager.Start(created.RoomID, players[0].PlayerID); apiErr != nil {
+		t.Fatalf("start: %v", apiErr)
+	}
+	return manager, players, created.RoomID, clock
+}
+
+// TestAutoPlayTriesNextCandidateWhenCoreRejects 覆盖「候选被 Core 拒绝 → 换下一个候选」。
+//
+// 背景（回归）：applyAction 对「Core 拒绝动作」返回 nil（它只把 response 回给玩家），
+// 早期实现把返回值当作「候选失败」的信号，于是攻击步骤第一个候选 pass 被拒后就被当成成功：
+// 攻击回退从不执行、被拒的 pass 仍记玩家一次超时、时限也不重挂（下一 Tick 立刻重试同一 pass）。
+// 这个用例把这条路径钉死：假 Core 只拒绝 pass，代打必须接着尝试攻击。
+func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
+	core := &scriptedCore{reject: map[string]bool{"pass": true}}
+	manager, players, roomID, clock := newScriptedFixture(t, core)
+	actor := players[0].PlayerID
+
+	manager.mu.Lock()
+	target := manager.rooms[roomID]
+	manager.mu.Unlock()
+	if target == nil {
+		t.Fatal("room not found")
+	}
+
+	target.mu.Lock()
+	target.turnPlayer = actor
+	target.turnStep = "attack"
+	target.legalAttackTargets = []string{players[1].PlayerID, players[2].PlayerID}
+	target.deadline = clock.Now().Add(-time.Second) // 已超时
+	target.mu.Unlock()
+
+	manager.Tick(clock.Now())
+
+	actions := core.actions()
+	if len(actions) < 2 {
+		t.Fatalf("代打只发了 %v, want 至少 [pass attack]", actions)
+	}
+	// 假 Core 只拒绝 pass → 第一个单目标攻击候选就应当被接受（"attack:1" 是单目标标记）。
+	last, secondLast := actions[len(actions)-1], actions[len(actions)-2]
+	if secondLast != "pass" || last != "attack:1" {
+		t.Fatalf("代打动作序列结尾 = [%s %s], want [pass attack:1]", secondLast, last)
+	}
+
+	target.mu.Lock()
+	member, seated := target.memberOf(actor)
+	deadline := target.deadline
+	target.mu.Unlock()
+	if !seated || member.timeouts != 1 {
+		t.Errorf("timeouts = %d, want 1（挂机记一次超时）", member.timeouts)
+	}
+	if len(target.pendingRaw) > 0 {
+		t.Error("假 Core 不产生 pending，不该有待处理选择")
+	}
+	if !deadline.After(clock.Now()) {
+		t.Error("打出动作之后时限应当被重挂")
+	}
+}
+
+// TestAutoPlayTriesWholeRangeAttack 覆盖「歌仙与动物」这类要求正好命中射程内全体的攻击。
+//
+// 背景：攻击不是「任选一个目标」—— 持有歌仙与动物（射程内全体）时单目标攻击会被 Core 拒绝，
+// 而「只要有可能就必须攻击」的玩家又不能 pass。代打必须先试单目标、再试「射程内全体」，
+// 否则候选全部失败，房间会一直顺延时限（永久卡住）。
+func TestAutoPlayTriesWholeRangeAttack(t *testing.T) {
+	core := &scriptedCore{reject: map[string]bool{"pass": true}, rejectShortAttack: true}
+	manager, players, roomID, clock := newScriptedFixture(t, core)
+
+	manager.mu.Lock()
+	target := manager.rooms[roomID]
+	manager.mu.Unlock()
+	if target == nil {
+		t.Fatal("room not found")
+	}
+
+	target.mu.Lock()
+	target.turnPlayer = players[0].PlayerID
+	target.turnStep = "attack"
+	target.legalAttackTargets = []string{players[1].PlayerID, players[2].PlayerID}
+	target.deadline = clock.Now().Add(-time.Second)
+	target.mu.Unlock()
+
+	manager.Tick(clock.Now())
+
+	actions := core.actions()
+	if len(actions) < 4 {
+		t.Fatalf("代打只发了 %v, want [..., pass, attack:1, attack:1, attack]", actions)
+	}
+	tail := actions[len(actions)-4:]
+	if tail[0] != "pass" || tail[3] != "attack" {
+		t.Fatalf("代打动作序列结尾 = %v, want [pass attack:1 attack:1 attack]", tail)
+	}
+
+	target.mu.Lock()
+	deadline := target.deadline
+	target.mu.Unlock()
+	if !deadline.After(clock.Now()) {
+		t.Error("打出「射程内全体」攻击之后时限应当被重挂")
+	}
 }

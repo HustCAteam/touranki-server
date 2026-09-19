@@ -118,12 +118,12 @@ type room struct {
 	turnPlayer string
 	turnStep   string
 	round      int
-	// alivePlayers 是最近一次 Core 状态里的存活玩家（代打在攻击步骤挑目标用）。
-	alivePlayers []string
-	pendingRaw   json.RawMessage
-	pendingTo    string
-	deadline     time.Time
-	offlineSince time.Time
+	// legalAttackTargets 是最近一次 Core 状态里「当前回合玩家能打的人」（代打组攻击候选用）。
+	legalAttackTargets []string
+	pendingRaw         json.RawMessage
+	pendingTo          string
+	deadline           time.Time
+	offlineSince       time.Time
 	// result 是 Server 侧的对局结论（认输）。
 	result *api.RoomResult
 }
@@ -435,7 +435,8 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 // 注意事项：无论成功失败，本方法都会自行投递 `response` 消息，并保证它先于该操作
 // 引起的 `state` / `events`（README 6.5）。失败不改变任何状态（Core 保证）。
 func (m *Manager) Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage) *api.Error {
-	return m.applyAction(ctx, roomID, playerID, requestID, action, false)
+	_, apiErr := m.applyAction(ctx, roomID, playerID, requestID, action, false)
+	return apiErr
 }
 
 // applyAction 是 Action 的内部实现。
@@ -443,20 +444,26 @@ func (m *Manager) Action(ctx context.Context, roomID, playerID, requestID string
 // 参数：
 //   - autoPlayed bool：true 表示这是超时后的代打 —— 代打不计入「成功行动」，
 //     因此不会清零该玩家的连续超时计数。
-func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage, autoPlayed bool) *api.Error {
+//
+// 返回值：
+//   - applied bool：Core **接受并应用**了这次动作（ok:true）。被 Core 拒绝（ok:false）时
+//     为 false —— 代打靠它判断「这个候选没打出去，换下一个」，因此不能用返回的 error 代替
+//     （error 只表示请求没能送达对局：房间不存在 / 不是成员）。
+//   - apiErr *api.Error：请求未能送达对局时的错误。
+func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage, autoPlayed bool) (bool, *api.Error) {
 	created, apiErr := m.lookup(roomID)
 	if apiErr != nil {
-		return apiErr
+		return false, apiErr
 	}
 
 	created.mu.Lock()
 	defer created.mu.Unlock()
 	if _, seated := created.seatOf(playerID); !seated {
-		return api.NewError(api.CodeNotInRoom, "你不在该房间内")
+		return false, api.NewError(api.CodeNotInRoom, "你不在该房间内")
 	}
 	if created.gameID == "" {
 		m.deliver(playerID, responseMessage(requestID, false, api.NewError(api.CodeForbidden, "对局尚未开始")))
-		return nil
+		return false, nil
 	}
 
 	result, callErr := m.bridge.call(ctx, coreRequest{
@@ -468,12 +475,12 @@ func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID s
 	})
 	if callErr != nil {
 		m.deliver(playerID, responseMessage(requestID, false, api.NewError(api.CodeInternal, "引擎暂时不可用")))
-		return nil
+		return false, nil
 	}
 
 	m.deliver(playerID, responseMessage(requestID, result.ok, result.err))
 	if !result.ok {
-		return nil
+		return false, nil
 	}
 	created.seq = result.seq
 	if !autoPlayed {
@@ -487,11 +494,11 @@ func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID s
 		created.phase = api.PhaseFinished
 		created.endedAt = &endedAt
 		m.pushRoom(created)
-		return nil
+		return true, nil
 	}
 	m.armDeadline(created, result)
 	m.pushRoom(created) // 刷新回合时限（前端据此渲染倒计时）
-	return nil
+	return true, nil
 }
 
 // State 返回某玩家的对局视图（README 5.4）。
@@ -831,10 +838,13 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 
 	played := false
 	for _, action := range actions {
-		if apiErr := m.applyAction(context.Background(), created.id, actor, m.newID("c"), action, true); apiErr != nil {
+		applied, apiErr := m.applyAction(context.Background(), created.id, actor, m.newID("c"), action, true)
+		if apiErr != nil || !applied {
+			// 注意：Core 拒绝动作时 apiErr 为 nil（响应已按 protocol 回给该玩家），必须看 applied，
+			// 否则「必须攻击」的玩家会被当成「pass 成功」，攻击回退永不执行。
 			m.logger.Warn("auto play attempt rejected",
 				zap.String("room_id", created.id), zap.String("player_id", actor),
-				zap.String("step", step), zap.Error(apiErr))
+				zap.String("step", step), zap.Any("action", json.RawMessage(action)), zap.Error(apiErr))
 			continue
 		}
 		played = true
@@ -917,15 +927,23 @@ func (created *room) autoActions() []json.RawMessage {
 		return []json.RawMessage{json.RawMessage(`{"type":"pass"}`)}
 	case "attack":
 		candidates := []json.RawMessage{json.RawMessage(`{"type":"pass"}`)}
-		for _, target := range created.alivePlayers {
-			if target == created.turnPlayer {
-				continue
-			}
+		// 单目标候选：普通攻击（恰好一个目标）。
+		for _, target := range created.legalAttackTargets {
 			payload, err := json.Marshal(map[string]any{"type": "attack", "targets": []string{target}})
 			if err != nil {
 				continue
 			}
 			candidates = append(candidates, payload)
+		}
+		// 全体候选：持有「歌仙与动物」时必须**正好**命中射程内全体，单目标会被 Core 拒绝。
+		if len(created.legalAttackTargets) > 1 {
+			payload, err := json.Marshal(map[string]any{
+				"type":    "attack",
+				"targets": append([]string(nil), created.legalAttackTargets...),
+			})
+			if err == nil {
+				candidates = append(candidates, payload)
+			}
 		}
 		return candidates
 	}
@@ -966,9 +984,7 @@ func (m *Manager) armDeadline(created *room, result outcome) {
 	created.turnPlayer = actor
 	created.turnStep = result.turnStep
 	created.round = result.round
-	if len(result.alivePlayers) > 0 {
-		created.alivePlayers = append(created.alivePlayers[:0], result.alivePlayers...)
-	}
+	created.legalAttackTargets = append(created.legalAttackTargets[:0], result.legalAttackTargets...)
 	created.pendingRaw = result.pending
 	created.pendingTo = result.pendingTo
 	if created.phase != api.PhaseRunning || result.finished || actor == "" || m.turnTimeout <= 0 {

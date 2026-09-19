@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"slices"
 	"strconv"
@@ -79,10 +78,6 @@ type Deps struct {
 	//
 	// 注意事项：为 nil 时该路径返回 INTERNAL，便于只测 REST 的场景。
 	WS http.Handler
-	// Static 是前端调试客户端的资源根目录（须含 index.html）；为 nil 时不挂载静态资源。
-	//
-	// 注意事项：只影响未注册的路径（见 staticHandler 的说明），/api/v1/* 的行为不因此改变。
-	Static fs.FS
 	// Logger 是日志器；为 nil 时退化为不输出。
 	Logger *zap.Logger
 	// Now 是取当前时间的函数；为 nil 时取 time.Now（测试可注入固定时钟）。
@@ -152,11 +147,6 @@ func New(deps Deps) http.Handler {
 		ws = http.HandlerFunc(h.wsUnavailable)
 	}
 	mux.Handle("/api/v1/ws", ws)
-
-	// 前端调试客户端（可选）：挂在根路径，业务路由更具体，不受影响。
-	if files := staticHandler(deps.Static); files != nil {
-		mux.Handle(StaticPrefix, files)
-	}
 
 	return h.logRequests(h.cors(mux))
 }
