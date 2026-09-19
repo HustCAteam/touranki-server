@@ -93,6 +93,8 @@ type outcome struct {
 	turnPlayer string
 	turnStep   string
 	round      int
+	// alivePlayers 是 state 里的存活玩家 id（代打在攻击步骤需要挑合法目标，见 autoActions）。
+	alivePlayers []string
 }
 
 // coreEvent 保留事件原文，只解析分发所需的可见性字段（README §7）。
@@ -190,6 +192,10 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 				Player string `json:"player"`
 				Step   string `json:"step"`
 			} `json:"turn"`
+			Players []struct {
+				ID    string `json:"id"`
+				Alive bool   `json:"alive"`
+			} `json:"players"`
 		}
 		if err := json.Unmarshal(parsed.State, &state); err != nil {
 			return outcome{}, fmt.Errorf("room: decode state: %w", err)
@@ -198,6 +204,12 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 		result.turnPlayer = state.Turn.Player
 		result.turnStep = state.Turn.Step
 		result.round = state.Round
+		result.alivePlayers = result.alivePlayers[:0]
+		for _, player := range state.Players {
+			if player.ID != "" && player.Alive {
+				result.alivePlayers = append(result.alivePlayers, player.ID)
+			}
+		}
 	}
 	return result, nil
 }

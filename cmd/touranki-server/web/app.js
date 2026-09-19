@@ -198,6 +198,7 @@ function handleMessage(player, message) {
 
 function send(player, action) {
   if (!player || !player.ws || player.ws.readyState !== WebSocket.OPEN) return;
+  player.error = null; // 清掉上一次的报错，避免和新结果混在一起
   const request_id = `c-${S.requestSeq++}`;
   player.ws.send(JSON.stringify({ type: 'action', request_id, action }));
 }
@@ -355,6 +356,10 @@ function renderPlayers() {
 function renderActions() {
   const box = $('#actions');
   clear(box);
+  // 被拒的操作要显眼：错误只在日志里时，玩家会以为「按钮点了没反应」。
+  for (const player of S.players) {
+    if (player.error) box.append(node('div', { class: 'warn' }, `上一次操作被拒（${player.name}）：${player.error}`));
+  }
   const state = stateOf();
   if (!state) { box.append('等待对局状态…'); return; }
 

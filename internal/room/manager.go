@@ -115,9 +115,11 @@ type room struct {
 	endedAt   *time.Time
 
 	// 回合状态（由每次 Core 响应刷新，供计时器与快照使用）。
-	turnPlayer   string
-	turnStep     string
-	round        int
+	turnPlayer string
+	turnStep   string
+	round      int
+	// alivePlayers 是最近一次 Core 状态里的存活玩家（代打在攻击步骤挑目标用）。
+	alivePlayers []string
 	pendingRaw   json.RawMessage
 	pendingTo    string
 	deadline     time.Time
@@ -822,23 +824,35 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 		return
 	}
 
-	action, ok := created.autoAction()
+	// 依次尝试候选动作，取第一个被 Core 接受的：攻击步骤里「必须攻击」的玩家不能 pass，
+	// 但可以打合法目标 —— 代打要替他打完，而不是因为自己不会打就记他一次超时。
+	actions := created.autoActions()
 	created.mu.Unlock()
-	if !ok {
-		// 引擎不该停在需要行动却没有合法代打动作的步骤上：只顺延时限并记录，不计数。
+
+	played := false
+	for _, action := range actions {
+		if apiErr := m.applyAction(context.Background(), created.id, actor, m.newID("c"), action, true); apiErr != nil {
+			m.logger.Warn("auto play attempt rejected",
+				zap.String("room_id", created.id), zap.String("player_id", actor),
+				zap.String("step", step), zap.Error(apiErr))
+			continue
+		}
+		played = true
+		break
+	}
+	if !played {
+		// 没有可代打的动作（或全部被拒）：顺延时限并记录，不计数 —— 超时算在玩家头上
+		// 的前提是「替他打得动」，打不动说明是代打/引擎这一侧的问题。
 		created.mu.Lock()
 		created.deadline = now.Add(m.turnTimeout)
 		created.mu.Unlock()
-		m.logger.Warn("turn timeout without a legal auto action",
+		m.logger.Warn("turn timeout without a legal auto play",
 			zap.String("room_id", created.id), zap.String("player_id", actor), zap.String("step", step))
 		return
 	}
 
 	m.logger.Info("turn timeout: auto play",
 		zap.String("room_id", created.id), zap.String("player_id", actor), zap.String("step", step))
-	if apiErr := m.applyAction(context.Background(), created.id, actor, m.newID("c"), action, true); apiErr != nil {
-		m.logger.Warn("auto play failed", zap.String("room_id", created.id), zap.Error(apiErr))
-	}
 
 	created.mu.Lock()
 	current, seated := created.memberOf(actor)
@@ -859,39 +873,63 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 	}
 }
 
-// autoAction 返回替行动者走一步的合法动作。
+// autoActions 返回替行动者走一步的候选动作，按优先级排列；调用方依次尝试，取第一个被接受的。
 //
-// 规则：有 pending 时回应其第一个选项；否则移动步骤掷骰、场所与攻击步骤放弃（pass）。
+// 规则：有 pending 时回应（yes_no 取最后一个选项＝不使用，其余取第一个选项）；否则移动步骤掷骰、
+// 场所步骤放弃；攻击步骤先尝试放弃，
+// 再逐个尝试攻击存活的其他玩家 —— 「只要有可能就必须攻击」的玩家（火の鳥 / 公开后的琪露诺）
+// 不能放弃，此时必须能替他打出一个合法攻击。
 //
-// 注意事项：调用方必须持有 created.mu；返回 false 表示当前步骤没有可代打的动作。
-func (created *room) autoAction() (json.RawMessage, bool) {
+// 注意事项：调用方必须持有 created.mu；返回空列表表示当前步骤没有可代打的动作。
+func (created *room) autoActions() []json.RawMessage {
 	if created.pendingTo != "" && len(created.pendingRaw) > 0 {
 		var prompt struct {
 			PromptID string `json:"prompt_id"`
+			Kind     string `json:"kind"`
 			Options  []struct {
 				Value json.RawMessage `json:"value"`
 			} `json:"options"`
 		}
 		if err := json.Unmarshal(created.pendingRaw, &prompt); err != nil || prompt.PromptID == "" || len(prompt.Options) == 0 {
-			return nil, false
+			return nil
+		}
+		// 取值策略：yes_no 询问取**最后一个**选项 —— 能力窗的「不使用」。替挂机玩家代打时
+		// 不该花掉他的一次性能力（有些能力还会打到他自己，例如核反应失控）；其余询问取第一个
+		// 选项（选择类询问的选项本身没有「放弃」语义，取哪个都合法）。
+		index := 0
+		if prompt.Kind == "yes_no" {
+			index = len(prompt.Options) - 1
 		}
 		payload, err := json.Marshal(map[string]any{
 			"type":      "respond",
 			"prompt_id": prompt.PromptID,
-			"value":     prompt.Options[0].Value,
+			"value":     prompt.Options[index].Value,
 		})
 		if err != nil {
-			return nil, false
+			return nil
 		}
-		return payload, true
+		return []json.RawMessage{payload}
 	}
 	switch created.turnStep {
 	case "move":
-		return json.RawMessage(`{"type":"move","mode":"dice"}`), true
-	case "area", "attack":
-		return json.RawMessage(`{"type":"pass"}`), true
+		return []json.RawMessage{json.RawMessage(`{"type":"move","mode":"dice"}`)}
+	case "area":
+		return []json.RawMessage{json.RawMessage(`{"type":"pass"}`)}
+	case "attack":
+		candidates := []json.RawMessage{json.RawMessage(`{"type":"pass"}`)}
+		for _, target := range created.alivePlayers {
+			if target == created.turnPlayer {
+				continue
+			}
+			payload, err := json.Marshal(map[string]any{"type": "attack", "targets": []string{target}})
+			if err != nil {
+				continue
+			}
+			candidates = append(candidates, payload)
+		}
+		return candidates
 	}
-	return nil, false
+	return nil
 }
 
 // concede 以「认输」结束房间。
@@ -928,6 +966,9 @@ func (m *Manager) armDeadline(created *room, result outcome) {
 	created.turnPlayer = actor
 	created.turnStep = result.turnStep
 	created.round = result.round
+	if len(result.alivePlayers) > 0 {
+		created.alivePlayers = append(created.alivePlayers[:0], result.alivePlayers...)
+	}
 	created.pendingRaw = result.pending
 	created.pendingTo = result.pendingTo
 	if created.phase != api.PhaseRunning || result.finished || actor == "" || m.turnTimeout <= 0 {
