@@ -473,6 +473,7 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | OPEN-9 | 正式账号体系（替代游客 token） | 待定 |
 | OPEN-10 | 房间规则：准备流程、回合计时、掉线宽限 / 认输语义 | **已落地**：准备流程与开局门槛、回合计时与超时代打、掉线宽限、认输结算见 §5.5 与 §11 表；「认输」目前只在 Server 侧成立（Core 无对应动作） |
 | OPEN-11 | 观战与回放通道 | 待定；Core 协议已预留观战查询语义（`state` 的 `viewer` 非对局玩家时仅返回公开信息，见 Core README 4.9） |
+| OPEN-12 | 前端形态：调试客户端与正式前端的关系 | 部分落地：`cmd/touranki-server/web/` 的**调试客户端**（§5.6）只服务本地试玩与联调；正式前端（独立仓库 `touranki-web`）仍待定，交互与视觉不复用本客户端 |
 
 > 其余项目级待定项见 `.pi/agent/AGENTS.md` 第八节。本文件新增的未决协议细节也登记到上表（编号沿用 OPEN 序列）。
 
@@ -483,5 +484,6 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | 版本 | 日期 | 变更 | 作者 |
 | :---: | :---: | :--- | :---: |
 | v0.1 | 2026-09-13 | 初稿：定位边界、Core 调用约定、HTTP / WS 协议、分发与隐私规则、错误码、版本策略 | 一撮灰 |
+| v0.4 | 2026-09-19 | 内嵌调试客户端与静态托管（§5.6、OPEN-12）：`GET /` 托管 `cmd/touranki-server/web/`，一页热座试玩；根路径只影响未注册路径，`/api/` 前缀行为不变 | Nakanomk |
 | v0.3 | 2026-09-19 | OPEN-10：准备流程与开局门槛（`/ready`、`ROOM_NOT_READY`）、回合计时与超时代打、掉线宽限、认输结算；`room` 对象新增 `ready` / `turn_player` / `turn_deadline` / `result`，新增三个计时环境变量 | Nakanomk |
 | v0.2 | 2026-09-18 | 落地 v1 实现：新增 `internal/{api,config,session,room,httpapi,ws}` 与 `cmd/touranki-server`；补 §3 实际结构、§11 验收命令与未定项选择 | Nakanomk |
