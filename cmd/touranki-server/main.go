@@ -6,8 +6,10 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,6 +29,12 @@ import (
 
 // 退出码：2 表示启动参数 / 配置有问题（与 Core CLI 的约定一致）。
 const exitUsage = 2
+
+// webFS 是内嵌的前端调试客户端（web/ 目录）：GET / 就能打开，和 REST 同源，
+// 因此不需要额外的 CORS 或 Origin 白名单配置。
+//
+//go:embed web
+var webFS embed.FS
 
 // shutdownTimeout 是收到信号后等待 HTTP 与 WebSocket 连接排空的上限。
 const shutdownTimeout = 10 * time.Second
@@ -120,11 +128,17 @@ func build(cfg config.Config, logger *zap.Logger) (http.Handler, *ws.Hub, *room.
 	hub := ws.NewHub(ws.Deps{Config: cfg, Sessions: sessions, Rooms: rooms, Logger: logger.Named("ws")})
 	// 房间把每次分发交给 hub；hub 负责按连接投递（Sink 契约：不阻塞、不回调）。
 	rooms.SetSink(hub)
+	files, err := fs.Sub(webFS, "web")
+	if err != nil {
+		// 编译期内嵌，取子目录失败只可能是构建配置被改坏。
+		panic(fmt.Errorf("embed web: %w", err))
+	}
 	handler := httpapi.New(httpapi.Deps{
 		Config:   cfg,
 		Sessions: sessions,
 		Rooms:    rooms,
 		WS:       hub,
+		Static:   files,
 		Logger:   logger.Named("http"),
 	})
 	return handler, hub, rooms

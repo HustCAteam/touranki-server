@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>touranki 调试客户端</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+
+<body>
+  <header>
+    <h1>touranki 调试客户端</h1>
+    <p class="hint">
+      本地热座试玩：一个页面里替你开好若干名玩家（各自一个 token 与一条 WebSocket），
+      点「开始对局」就能玩。它只用于调试（默认显示所有人身份，可用右上角开关关掉）。
+    </p>
+  </header>
+
+  <section id="setup" class="panel">
+    <div class="row">
+      <label>人数
+        <select id="setup-count">
+          <option>3</option>
+          <option>4</option>
+          <option>5</option>
+          <option>6</option>
+          <option>7</option>
+          <option>8</option>
+        </select>
+      </label>
+      <label>模式
+        <select id="setup-mode">
+          <option value="normal">normal（普通）</option>
+          <option value="basic">basic（基础，无能力）</option>
+          <option value="hard">hard（困难）</option>
+          <option value="lunatic">lunatic（狂气）</option>
+        </select>
+      </label>
+      <label>种子（留空则由服务端随机）
+        <input id="setup-seed" type="number" placeholder="例如 9">
+      </label>
+      <button id="setup-start">开始对局</button>
+    </div>
+    <p class="hint" id="setup-status"></p>
+  </section>
+
+  <section id="game" hidden>
+    <div class="panel" id="status"></div>
+    <div class="panel">
+      <h2>棋盘</h2>
+      <div id="board" class="board"></div>
+    </div>
+    <div class="panel">
+      <h2>玩家</h2>
+      <div class="row"><label><input type="checkbox" id="toggle-all" checked> 全知视角（显示所有人的身份与私有信息）</label></div>
+      <table id="players"></table>
+    </div>
+    <div class="panel" id="action-panel">
+      <h2>当前操作</h2>
+      <div id="actions"></div>
+    </div>
+    <div class="panel">
+      <h2>事件</h2>
+      <div id="log" class="log"></div>
+    </div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+
+</html>
