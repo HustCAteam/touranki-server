@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"go.uber.org/zap"
-	tourankicore "touranki-core"
 
 	"touranki-server/internal/api"
 	"touranki-server/internal/session"
@@ -44,8 +43,8 @@ type Sink interface {
 type Options struct {
 	// Sessions 提供玩家名与在线状态（房间快照里的 name / online 字段）。
 	Sessions *session.Store
-	// Core 是进程内引擎；必须已构造（tourankicore.New）。
-	Core *tourankicore.Core
+	// Core 是进程内引擎；必须已构造（生产路径传 tourankicore.New(...)）。
+	Core coreEngine
 	// Logger 为空时使用 zap.NewNop()。
 	Logger *zap.Logger
 	// Now 可注入时间源；为空取 time.Now。
@@ -118,6 +117,9 @@ func New(opts Options) *Manager {
 	newID := opts.NewID
 	if newID == nil {
 		newID = randomID
+	}
+	if opts.Core == nil {
+		panic("room: Options.Core is required")
 	}
 	return &Manager{
 		rooms:    make(map[string]*room),

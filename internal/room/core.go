@@ -11,17 +11,24 @@ import (
 	"fmt"
 
 	"go.uber.org/zap"
-	tourankicore "touranki-core"
 
 	"touranki-server/internal/api"
 )
+
+// coreEngine 是 Core 门面里 Server 需要的全部能力：字节进、字节出。
+//
+// 注意事项：抽成接口是为了让测试能注入会 panic / 报错的实现，验证进程内调用的
+// 兜底路径（Core 是进程内库，它崩就是 Server 崩）。生产路径传 *tourankicore.Core。
+type coreEngine interface {
+	Handle(ctx context.Context, req []byte) ([]byte, error)
+}
 
 // coreBridge 是 Server 调用 Core 的唯一入口（README §2）。
 //
 // 注意事项：Server 只允许 import Core 根包 tourankicore，不得 import
 // touranki-core/internal/...；因此这里只使用 Handle 的字节进 / 字节出契约。
 type coreBridge struct {
-	core   *tourankicore.Core
+	core   coreEngine
 	logger *zap.Logger
 }
 

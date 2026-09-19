@@ -365,16 +365,47 @@ func TestLifecycleGuards(t *testing.T) {
 	}
 }
 
+// panickingEngine 是一个必定 panic 的假引擎，用于验证调用边界的兜底。
+//
+// 回归背景：Core 是进程内库调用，一次 panic 会带走整个 Server；桥接层必须 recover
+// 并转成错误（Core 侧确实出现过空指针 panic：create 缺 ruleset，现已修复，但兜底不能少）。
+type panickingEngine struct{}
+
+func (panickingEngine) Handle(context.Context, []byte) ([]byte, error) {
+	panic("core boom")
+}
+
 // TestCorePanicIsContained 覆盖进程内 Core 发生 panic 时的兜底：Server 必须活着。
 func TestCorePanicIsContained(t *testing.T) {
-	bridge := &coreBridge{
-		core:   tourankicore.New(tourankicore.Options{Logger: zap.NewNop()}),
-		logger: zap.NewNop(),
-	}
-	// Core 对缺失 ruleset 的 create 会空指针 panic（core.go:143）——这里必须变成 error。
-	payload := json.RawMessage(`{"protocol":1,"request_id":"r-1","game_id":"g-panic","action":{"type":"create","players":[{"id":"p-1","name":"A"},{"id":"p-2","name":"B"},{"id":"p-3","name":"C"}]}}`)
-	if _, err := bridge.handle(context.Background(), payload); err == nil {
+	bridge := &coreBridge{core: panickingEngine{}, logger: zap.NewNop()}
+	if _, err := bridge.handle(context.Background(), []byte(`{"protocol":1}`)); err == nil {
 		t.Fatal("expected the bridge to contain the core panic and return an error")
+	}
+}
+
+// TestCreateWithoutRulesetIsAccepted 覆盖 Core 侧修复后的行为：缺 ruleset 的 create 是合法请求。
+//
+// 注意事项：Server 自己也会把空 ruleset 补齐为 {}（见 cards/room 的 Start），这里验证的是
+// 「即使原样透传，Core 也不会崩」——即服务端不再需要靠 recover 才能活下来。
+func TestCreateWithoutRulesetIsAccepted(t *testing.T) {
+	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
+	bridge := &coreBridge{core: engine, logger: zap.NewNop()}
+	payload := json.RawMessage(`{"protocol":1,"request_id":"r-1","game_id":"g-no-ruleset","action":{"type":"create","players":[{"id":"p-1","name":"A"},{"id":"p-2","name":"B"},{"id":"p-3","name":"C"}],"seed":7}}`)
+	raw, err := bridge.handle(context.Background(), payload)
+	if err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	var response struct {
+		OK    bool `json:"ok"`
+		State struct {
+			Mode string `json:"mode"`
+		} `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !response.OK || response.State.Mode != "basic" {
+		t.Fatalf("response = %s, want ok with mode basic", raw)
 	}
 }
 
