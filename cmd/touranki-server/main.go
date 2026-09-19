@@ -45,6 +45,14 @@ func main() {
 	defer func() { _ = logger.Sync() }()
 
 	handler, hub, rooms := build(cfg, logger)
+	// 回合计时：1 秒推进一次；超时由房间层代打合法动作（OPEN-10）。
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	go func() {
+		for range ticker.C {
+			rooms.Tick(time.Now())
+		}
+	}()
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           handler,
@@ -101,7 +109,14 @@ func main() {
 func build(cfg config.Config, logger *zap.Logger) (http.Handler, *ws.Hub, *room.Manager) {
 	sessions := session.NewStore()
 	engine := tourankicore.New(tourankicore.Options{Logger: logger.Named("core")})
-	rooms := room.New(room.Options{Sessions: sessions, Core: engine, Logger: logger.Named("room")})
+	rooms := room.New(room.Options{
+		Sessions:        sessions,
+		Core:            engine,
+		Logger:          logger.Named("room"),
+		TurnTimeout:     cfg.TurnTimeout,
+		TimeoutStrikes:  cfg.TimeoutStrikes,
+		DisconnectGrace: cfg.DisconnectGrace,
+	})
 	hub := ws.NewHub(ws.Deps{Config: cfg, Sessions: sessions, Rooms: rooms, Logger: logger.Named("ws")})
 	// 房间把每次分发交给 hub；hub 负责按连接投递（Sink 契约：不阻塞、不回调）。
 	rooms.SetSink(hub)

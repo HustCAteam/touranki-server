@@ -68,6 +68,57 @@ type fixture struct {
 	sessions *session.Store
 	players  []session.Session
 	roomID   string
+	clock    *testClock
+}
+
+// testClock 是可推进的时钟：回合计时的测试直接喂时间，不 sleep。
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{now: time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	return c.now
+}
+
+// tick 推进时钟并驱动一次计时器。
+func (f *fixture) tick(d time.Duration) {
+	now := f.clock.Advance(d)
+	f.manager.Tick(now)
+}
+
+// room 返回房间快照。
+func (f *fixture) room(t *testing.T) *api.Room {
+	t.Helper()
+	snapshot, apiErr := f.manager.Snapshot(f.roomID)
+	if apiErr != nil {
+		t.Fatalf("snapshot: %v", apiErr)
+	}
+	return snapshot
+}
+
+// stateDeliveries 返回自 mark 起投递给某玩家的 state 消息数量（用于观察「是否发生了代打」）。
+func (f *fixture) stateDeliveries(mark int, playerID string) int {
+	count := 0
+	for _, delivered := range f.sink.forPlayer(mark, playerID) {
+		if delivered.message.Type == api.MsgState {
+			count++
+		}
+	}
+	return count
 }
 
 func newFixture(t *testing.T, playerCount int, ruleset string) *fixture {
@@ -75,11 +126,12 @@ func newFixture(t *testing.T, playerCount int, ruleset string) *fixture {
 	sessions := session.NewStore()
 	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
 	counter := 0
+	clock := newTestClock()
 	manager := New(Options{
 		Sessions: sessions,
 		Core:     engine,
 		Logger:   zap.NewNop(),
-		Now:      func() time.Time { return time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC) },
+		Now:      clock.Now,
 		NewID: func(prefix string) string {
 			counter++
 			return prefix + "-t" + strconv.Itoa(counter)
@@ -106,7 +158,15 @@ func newFixture(t *testing.T, playerCount int, ruleset string) *fixture {
 			t.Fatalf("join %s: %v", player.PlayerID, apiErr)
 		}
 	}
-	return &fixture{manager: manager, sink: sink, sessions: sessions, players: players, roomID: created.RoomID}
+	// 全员准备：房主开局要求所有人就绪（OPEN-10 的准备流程）。
+	for _, player := range players {
+		if _, apiErr := manager.Ready(created.RoomID, player.PlayerID, true); apiErr != nil {
+			t.Fatalf("ready %s: %v", player.PlayerID, apiErr)
+		}
+		// 夹具默认全员在线：真实流程里玩家通过 WebSocket 上线（hub 会置位）。
+		sessions.SetOnline(player.PlayerID, true)
+	}
+	return &fixture{manager: manager, sink: sink, sessions: sessions, players: players, roomID: created.RoomID, clock: clock}
 }
 
 // roleCards 读取「每位玩家在开局后收到的角色卡 id」，顺带校验每人恰好收到一张。
@@ -422,5 +482,334 @@ func TestActionRequiresRunningGame(t *testing.T) {
 	}
 	if delivered[0].message.Error == nil || delivered[0].message.Error.Code != api.CodeForbidden {
 		t.Errorf("unexpected error payload: %+v", delivered[0].message.Error)
+	}
+}
+
+// TestReadyGatesStart 覆盖准备流程：全员就绪前房主不能开局。
+func TestReadyGatesStart(t *testing.T) {
+	f := newFixture(t, 3, `{"mode":"basic"}`)
+	first, second := f.players[0].PlayerID, f.players[1].PlayerID
+
+	// 非成员不能准备。
+	outsider, err := f.sessions.Create("外人")
+	if err != nil {
+		t.Fatalf("create outsider: %v", err)
+	}
+	if _, apiErr := f.manager.Ready(f.roomID, outsider.PlayerID, true); apiErr == nil || apiErr.Code != api.CodeNotInRoom {
+		t.Errorf("ready by outsider: got %v, want NOT_IN_ROOM", apiErr)
+	}
+	if _, apiErr := f.manager.Ready(f.roomID, second, false); apiErr != nil {
+		t.Fatalf("ready off: %v", apiErr)
+	}
+	if _, apiErr := f.manager.Start(f.roomID, first); apiErr == nil || apiErr.Code != api.CodeRoomNotReady {
+		t.Fatalf("start with an unready player: got %v, want ROOM_NOT_READY", apiErr)
+	}
+	if _, apiErr := f.manager.Ready(f.roomID, second, true); apiErr != nil {
+		t.Fatalf("ready on: %v", apiErr)
+	}
+	if _, apiErr := f.manager.Start(f.roomID, first); apiErr != nil {
+		t.Fatalf("start after everyone ready: %v", apiErr)
+	}
+	// 开局后再改准备：拒绝。
+	if _, apiErr := f.manager.Ready(f.roomID, second, false); apiErr == nil || apiErr.Code != api.CodeRoomStarted {
+		t.Errorf("ready after start: got %v, want ROOM_STARTED", apiErr)
+	}
+}
+
+// TestTurnTimerAutoPlaysAndConcedes 覆盖回合计时：超时代打合法动作、连续超时按人累计后认输。
+// newTimerFixture 构造一个 30 秒回合时限的房间夹具（可控时钟、全员在线、全员已准备）。
+func newTimerFixture(t *testing.T, strikes int) *fixture {
+	t.Helper()
+	t.Helper()
+	sessions := session.NewStore()
+	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
+	clock := newTestClock()
+	counter := 0
+	manager := New(Options{
+		Sessions:       sessions,
+		Core:           engine,
+		Logger:         zap.NewNop(),
+		Now:            clock.Now,
+		TurnTimeout:    30 * time.Second,
+		TimeoutStrikes: strikes,
+		NewID: func(prefix string) string {
+			counter++
+			return prefix + "-t" + strconv.Itoa(counter)
+		},
+	})
+	sink := &captureSink{}
+	manager.SetSink(sink)
+
+	players := make([]session.Session, 0, 3)
+	for index := range 3 {
+		created, err := sessions.Create("玩家" + strconv.Itoa(index+1))
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		sessions.SetOnline(created.PlayerID, true)
+		players = append(players, created)
+	}
+	seed := int64(1)
+	created, apiErr := manager.Create(players[0].PlayerID, "计时房", 3, true, json.RawMessage(`{"mode":"basic"}`), &seed)
+	if apiErr != nil {
+		t.Fatalf("create room: %v", apiErr)
+	}
+	for _, player := range players[1:] {
+		if _, apiErr := manager.Join(created.RoomID, player.PlayerID); apiErr != nil {
+			t.Fatalf("join: %v", apiErr)
+		}
+	}
+	for _, player := range players {
+		if _, apiErr := manager.Ready(created.RoomID, player.PlayerID, true); apiErr != nil {
+			t.Fatalf("ready: %v", apiErr)
+		}
+	}
+	if _, apiErr := manager.Start(created.RoomID, players[0].PlayerID); apiErr != nil {
+		t.Fatalf("start: %v", apiErr)
+	}
+	return &fixture{manager: manager, sink: sink, sessions: sessions, players: players, roomID: created.RoomID, clock: clock}
+}
+
+// turnOwner 返回当前行动者（房间快照里的 turn_player）。
+func (f *fixture) turnOwner(t *testing.T) string {
+	t.Helper()
+	actor := f.room(t).TurnPlayer
+	if actor == "" {
+		t.Fatal("进行中应给出当前行动者")
+	}
+	return actor
+}
+
+// playStep 让行动者自己走一步（超时计数应随之清零）。
+func (f *fixture) playStep(t *testing.T, playerID string) {
+	t.Helper()
+	state, apiErr := f.manager.State(f.roomID, playerID, nil)
+	if apiErr != nil {
+		t.Fatalf("state: %v", apiErr)
+	}
+	var view struct {
+		Turn struct {
+			Step string `json:"step"`
+		} `json:"turn"`
+	}
+	if err := json.Unmarshal(state.State, &view); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	action := json.RawMessage(`{"type":"pass"}`)
+	if view.Turn.Step == "move" {
+		action = json.RawMessage(`{"type":"move","mode":"dice"}`)
+	}
+	// 有待处理选择时不能 pass，回应第一个选项（与超时代打的策略一致）。
+	if state.Pending != nil {
+		var prompt struct {
+			PromptID string `json:"prompt_id"`
+			Options  []struct {
+				Value json.RawMessage `json:"value"`
+			} `json:"options"`
+		}
+		if err := json.Unmarshal(state.Pending, &prompt); err != nil || prompt.PromptID == "" || len(prompt.Options) == 0 {
+			t.Fatalf("decode pending: %v (%s)", err, state.Pending)
+		}
+		payload, err := json.Marshal(map[string]any{"type": "respond", "prompt_id": prompt.PromptID, "value": prompt.Options[0].Value})
+		if err != nil {
+			t.Fatalf("marshal respond: %v", err)
+		}
+		action = payload
+	}
+	if apiErr := f.manager.Action(context.Background(), f.roomID, playerID, "c-human", action); apiErr != nil {
+		t.Fatalf("human action in step %q: %v", view.Turn.Step, apiErr)
+	}
+}
+
+// playTurn 让该玩家走完自己的整个回合（不推进时钟，因此不会触发超时）。
+func (f *fixture) playTurn(t *testing.T, playerID string) {
+	t.Helper()
+	for step := 0; step < 10; step++ {
+		if f.room(t).Result != nil || f.turnOwner(t) != playerID {
+			return
+		}
+		f.playStep(t, playerID)
+	}
+	t.Fatalf("玩家 %s 的回合没有在 10 步内结束", playerID)
+}
+
+func TestTurnTimerAutoPlaysAndConcedes(t *testing.T) {
+	t.Run("时限未到不代打", func(t *testing.T) {
+		f := newTimerFixture(t, 2)
+		mark := f.sink.window()
+		f.tick(10 * time.Second)
+		if got := f.stateDeliveries(mark, f.players[0].PlayerID); got != 0 {
+			t.Errorf("时限未到却投递了 %d 条 state", got)
+		}
+		if deadline := f.room(t).TurnDeadline; deadline == nil {
+			t.Error("进行中应给出回合时限")
+		}
+	})
+
+	t.Run("超时代打并重新计时", func(t *testing.T) {
+		f := newTimerFixture(t, 2)
+		mark := f.sink.window()
+		f.tick(31 * time.Second)
+		if got := f.stateDeliveries(mark, f.players[0].PlayerID); got == 0 {
+			t.Error("超时后应代打一步（投递新的 state）")
+		}
+		if f.room(t).Result != nil {
+			t.Fatal("第一次超时不该认输")
+		}
+	})
+
+	t.Run("连续超时达到阈值后认输", func(t *testing.T) {
+		f := newTimerFixture(t, 2)
+		f.tick(31 * time.Second)
+		if f.room(t).Result != nil {
+			t.Fatal("第一次超时不该认输（阈值 2）")
+		}
+		for step := 0; step < 30 && f.room(t).Result == nil; step++ {
+			f.tick(31 * time.Second)
+		}
+		result := f.room(t).Result
+		if result == nil {
+			t.Fatal("连续超时达到阈值后应判认输")
+		}
+		if result.Reason != "conceded" || result.Cause != "timeout" {
+			t.Errorf("result = %+v, want conceded/timeout", result)
+		}
+		if result.Conceder == "" {
+			t.Error("认输者不该为空")
+		}
+	})
+
+	t.Run("阈值未到不认输", func(t *testing.T) {
+		f := newTimerFixture(t, 99)
+		for step := 0; step < 30; step++ {
+			f.tick(31 * time.Second)
+		}
+		if result := f.room(t).Result; result != nil {
+			t.Fatalf("阈值 99 时不该认输，实际 %+v", result)
+		}
+	})
+}
+
+// TestTurnTimerPausesForOfflineActor 覆盖掉线宽限：行动者掉线时暂停计时，宽限用完按认输处理。
+func TestTurnTimerPausesForOfflineActor(t *testing.T) {
+	f := newFixture(t, 3, `{"mode":"basic"}`)
+	if _, apiErr := f.manager.Start(f.roomID, f.players[0].PlayerID); apiErr != nil {
+		t.Fatalf("start: %v", apiErr)
+	}
+	actor := f.room(t).TurnPlayer
+	if actor == "" {
+		t.Fatal("开局后应给出当前行动者")
+	}
+	f.sessions.SetOnline(actor, false) // 行动者掉线
+
+	mark := f.sink.window()
+	f.tick(31 * time.Second) // 超过回合时限
+	if got := f.stateDeliveries(mark, actor); got != 0 {
+		t.Errorf("掉线期间不该代打，实际投递 %d 条 state", got)
+	}
+	if deadline := f.room(t).TurnDeadline; deadline != nil {
+		t.Error("行动者掉线时应省略回合时限（前端显示等待重连）")
+	}
+	if f.room(t).Result != nil {
+		t.Fatal("宽限未用完不该认输")
+	}
+
+	f.tick(defaultDisconnectGrace + time.Second)
+	result := f.room(t).Result
+	if result == nil || result.Cause != "disconnect" {
+		t.Fatalf("宽限用完后应按掉线认输，实际 %+v", result)
+	}
+	if result.Conceder != actor {
+		t.Errorf("认输者 = %q, want %q", result.Conceder, actor)
+	}
+}
+
+// TestTurnTimerDisabled 覆盖关闭回合计时（TurnTimeout 为负）。
+func TestTurnTimerDisabled(t *testing.T) {
+	sessions := session.NewStore()
+	manager := New(Options{
+		Sessions:    sessions,
+		Core:        tourankicore.New(tourankicore.Options{Logger: zap.NewNop()}),
+		Logger:      zap.NewNop(),
+		TurnTimeout: -1,
+	})
+	sink := &captureSink{}
+	manager.SetSink(sink)
+
+	players := make([]session.Session, 0, 3)
+	for index := range 3 {
+		created, err := sessions.Create("玩家" + strconv.Itoa(index+1))
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		sessions.SetOnline(created.PlayerID, true)
+		players = append(players, created)
+	}
+	seed := int64(1)
+	created, apiErr := manager.Create(players[0].PlayerID, "无计时房", 3, true, json.RawMessage(`{"mode":"basic"}`), &seed)
+	if apiErr != nil {
+		t.Fatalf("create room: %v", apiErr)
+	}
+	for _, player := range players[1:] {
+		if _, apiErr := manager.Join(created.RoomID, player.PlayerID); apiErr != nil {
+			t.Fatalf("join: %v", apiErr)
+		}
+	}
+	for _, player := range players {
+		if _, apiErr := manager.Ready(created.RoomID, player.PlayerID, true); apiErr != nil {
+			t.Fatalf("ready: %v", apiErr)
+		}
+	}
+	if _, apiErr := manager.Start(created.RoomID, players[0].PlayerID); apiErr != nil {
+		t.Fatalf("start: %v", apiErr)
+	}
+
+	snapshot, apiErr := manager.Snapshot(created.RoomID)
+	if apiErr != nil {
+		t.Fatalf("snapshot: %v", apiErr)
+	}
+	if snapshot.TurnDeadline != nil {
+		t.Error("关闭回合计时后不该给出时限")
+	}
+	mark := sink.window()
+	manager.Tick(time.Now().Add(24 * time.Hour))
+	if len(sink.since(mark)) != 0 {
+		t.Error("关闭回合计时后 Tick 不该有任何动作")
+	}
+}
+
+// TestHumanActionResetsTimeoutStrikes 覆盖「玩家自己行动后连续超时清零」。
+//
+// 差异验证：对照 TestTurnTimerAutoPlaysAndConcedes 的「连续超时达到阈值后认输」——
+// 同样一路超时，若该玩家在自己的回合里行动过一次，计数清零，到下一轮都不会认输。
+func TestHumanActionResetsTimeoutStrikes(t *testing.T) {
+	f := newTimerFixture(t, 2)
+	idle := f.players[0].PlayerID
+	others := []string{f.players[1].PlayerID, f.players[2].PlayerID}
+
+	// 第一轮：只有 p1 挂机（其余人正常行动）→ p1 记 1 次超时，不认输。
+	for range 3 {
+		f.tick(31 * time.Second)
+	}
+	for _, player := range others {
+		f.playTurn(t, player)
+	}
+	if result := f.room(t).Result; result != nil {
+		t.Fatalf("p1 第一次超时不该认输：%+v", result)
+	}
+
+	// 第二轮：p1 自己行动（连续超时清零），其余人照常。
+	f.playTurn(t, idle)
+	for _, player := range others {
+		f.playTurn(t, player)
+	}
+
+	// 第三轮：p1 再挂机一轮 —— 因为第二轮清零，此时只有 1 次，仍不该认输。
+	// （对照：若没有清零，这里就是第 2 次，会按 TestTurnTimerAutoPlaysAndConcedes 判负。）
+	for range 3 {
+		f.tick(31 * time.Second)
+	}
+	if result := f.room(t).Result; result != nil {
+		t.Fatalf("清零后 p1 再挂机一轮不该认输：%+v", result)
 	}
 }

@@ -32,6 +32,7 @@ const (
 	CodeRoomNotFound            = "ROOM_NOT_FOUND"
 	CodeRoomFull                = "ROOM_FULL"
 	CodeRoomStarted             = "ROOM_STARTED"
+	CodeRoomNotReady            = "ROOM_NOT_READY"
 	CodeAlreadyInRoom           = "ALREADY_IN_ROOM"
 	CodeNotInRoom               = "NOT_IN_ROOM"
 	CodeNotHost                 = "NOT_HOST"
@@ -67,7 +68,7 @@ func (e *Error) HTTPStatus() int {
 		return 403
 	case CodeRoomNotFound:
 		return 404
-	case CodeRoomFull, CodeRoomStarted, CodeAlreadyInRoom, CodeNotInRoom:
+	case CodeRoomFull, CodeRoomStarted, CodeAlreadyInRoom, CodeNotInRoom, CodeRoomNotReady:
 		return 409
 	case CodeProtocolVersionMismatch:
 		return 426
@@ -93,6 +94,19 @@ type RoomPlayer struct {
 	Name     string `json:"name"`
 	Seat     int    `json:"seat"`
 	Online   bool   `json:"online"`
+	// Ready 是「准备就绪」标记：准备阶段（waiting）里由玩家自己设置，房主开局要求全员就绪。
+	Ready bool `json:"ready"`
+}
+
+// RoomResult 是 Server 侧的对局结论。
+//
+// 注意事项：只有在 Server 主动结束房间时才有值（玩家认输 / 连续超时判负）；
+// 规则意义上的胜负仍以 Core 给出的 state.result 为准。
+type RoomResult struct {
+	Reason   string    `json:"reason"`             // 目前仅 "conceded"（认输）
+	Cause    string    `json:"cause,omitempty"`    // timeout（连续超时）/ disconnect（掉线超时）
+	Conceder string    `json:"conceder,omitempty"` // 认输的玩家 id
+	At       time.Time `json:"at"`                 // 结论产生时刻
 }
 
 // Room 是房间快照（README 5.3）。
@@ -111,6 +125,12 @@ type Room struct {
 	CreatedAt    time.Time       `json:"created_at"`
 	StartedAt    *time.Time      `json:"started_at"`
 	FinishedAt   *time.Time      `json:"finished_at"`
+	// TurnPlayer 是当前需要行动的人（有 pending 时是待回应的玩家，否则是当前回合玩家）。
+	TurnPlayer string `json:"turn_player,omitempty"`
+	// TurnDeadline 是该行动者的回合时限（RFC3339）；行动者掉线或对局未进行时省略。
+	TurnDeadline *time.Time `json:"turn_deadline,omitempty"`
+	// Result 见 RoomResult。
+	Result *RoomResult `json:"result,omitempty"`
 }
 
 // Session 是创建会话的响应体（README 5.1）。

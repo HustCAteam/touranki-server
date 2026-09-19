@@ -45,6 +45,13 @@ type stateCall struct {
 }
 
 // fakeRooms 是 Rooms 的内存替身：记录入参并按需返回预置结果。
+// readyCall 记录一次准备标记的设置。
+type readyCall struct {
+	roomID   string
+	playerID string
+	ready    bool
+}
+
 type fakeRooms struct {
 	mu sync.Mutex
 
@@ -52,6 +59,7 @@ type fakeRooms struct {
 	joinCalls   []roomCall
 	leaveCalls  []roomCall
 	startCalls  []roomCall
+	readyCalls  []readyCall
 	detailCalls []string
 	stateCalls  []stateCall
 
@@ -76,6 +84,28 @@ func (f *fakeRooms) Create(hostPlayerID, name string, maxPlayers int, isPublic b
 		return nil, f.failure
 	}
 	return f.room, nil
+}
+
+// Ready 记录准备标记的设置（fake 只做转发，语义由真实房间管理器的测试覆盖）。
+func (f *fakeRooms) Ready(roomID, playerID string, ready bool) (*api.Room, *api.Error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readyCalls = append(f.readyCalls, readyCall{roomID: roomID, playerID: playerID, ready: ready})
+	if f.failure != nil {
+		return nil, f.failure
+	}
+	return f.room, nil
+}
+
+// lastReady 返回最近一次准备调用；没有调用过则失败。
+func (f *fakeRooms) lastReady(t *testing.T) readyCall {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.readyCalls) == 0 {
+		t.Fatal("Rooms.Ready 未被调用")
+	}
+	return f.readyCalls[len(f.readyCalls)-1]
 }
 
 func (f *fakeRooms) Join(roomID, playerID string) (*api.Room, *api.Error) {
@@ -476,6 +506,7 @@ func TestProtectedRoutesRejectBadToken(t *testing.T) {
 		{http.MethodGet, "/api/v1/rooms/r-1a2b", ""},
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/join", ""},
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/leave", ""},
+		{http.MethodPost, "/api/v1/rooms/r-1a2b/ready", `{"ready":true}`},
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/start", ""},
 		{http.MethodGet, "/api/v1/rooms/r-1a2b/state", ""},
 	}
@@ -694,6 +725,7 @@ func TestRoomErrorsMapToHTTPStatus(t *testing.T) {
 		{api.CodeNotHost, http.StatusForbidden},
 		{api.CodeForbidden, http.StatusForbidden},
 		{api.CodeRoomFull, http.StatusConflict},
+		{api.CodeRoomNotReady, http.StatusConflict},
 		{api.CodeAlreadyInRoom, http.StatusConflict},
 		{api.CodeNotInRoom, http.StatusConflict},
 		{api.CodeRoomStarted, http.StatusConflict},
@@ -1020,4 +1052,41 @@ func copyInt64(value *int64) *int64 {
 	}
 	copied := *value
 	return &copied
+}
+
+// TestReadyRoom 覆盖 POST /api/v1/rooms/{id}/ready 的请求校验与转发。
+func TestReadyRoom(t *testing.T) {
+	env := newTestEnv(t, config.Config{})
+
+	t.Run("设置准备", func(t *testing.T) {
+		res := env.do(http.MethodPost, "/api/v1/rooms/r-1a2b/ready",
+			reqOpts{token: env.player.Token, body: `{"ready":true}`})
+		res.requireStatus(t, http.StatusOK)
+		call := env.rooms.lastReady(t)
+		if call.roomID != "r-1a2b" || call.playerID != env.player.PlayerID || !call.ready {
+			t.Fatalf("调用参数 = %+v，期望 room_id=r-1a2b / player_id=%s / ready=true", call, env.player.PlayerID)
+		}
+	})
+
+	t.Run("取消准备", func(t *testing.T) {
+		res := env.do(http.MethodPost, "/api/v1/rooms/r-1a2b/ready",
+			reqOpts{token: env.player.Token, body: `{"ready":false}`})
+		res.requireStatus(t, http.StatusOK)
+		if call := env.rooms.lastReady(t); call.ready {
+			t.Fatalf("ready 应为 false，实际 %+v", call)
+		}
+	})
+
+	t.Run("缺少 ready 字段", func(t *testing.T) {
+		res := env.do(http.MethodPost, "/api/v1/rooms/r-1a2b/ready",
+			reqOpts{token: env.player.Token, body: `{}`})
+		res.requireStatus(t, http.StatusBadRequest)
+		res.requireError(t, api.CodeBadMessage)
+	})
+
+	t.Run("未鉴权", func(t *testing.T) {
+		res := env.do(http.MethodPost, "/api/v1/rooms/r-1a2b/ready", reqOpts{body: `{"ready":true}`})
+		res.requireStatus(t, http.StatusUnauthorized)
+		res.requireError(t, api.CodeUnauthorized)
+	})
 }

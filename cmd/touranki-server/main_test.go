@@ -276,6 +276,22 @@ func TestFullGameOverRealSockets(t *testing.T) {
 	// 未鉴权与越权访问必须被拒。
 	host.do(http.MethodGet, "/api/v1/rooms/"+roomID, "", nil, nil, http.StatusUnauthorized)
 	second.do(http.MethodPost, "/api/v1/rooms/"+roomID+"/start", second.token, nil, nil, http.StatusForbidden)
+	// 准备流程：全员就绪前房主不能开局（409 ROOM_NOT_READY）。
+	host.do(http.MethodPost, "/api/v1/rooms/"+roomID+"/start", host.token, nil, nil, http.StatusConflict)
+	readyPlayers := 0
+	for _, client := range []*testClient{host, second, third} {
+		var ready roomPayload
+		client.do(http.MethodPost, "/api/v1/rooms/"+roomID+"/ready", client.token, map[string]any{"ready": true}, &ready, http.StatusOK)
+		readyPlayers = 0
+		for _, player := range ready.Data.Players {
+			if player.Ready {
+				readyPlayers++
+			}
+		}
+	}
+	if readyPlayers != 3 {
+		t.Fatalf("ready players = %d, want 3", readyPlayers)
+	}
 
 	clients := map[string]*wsClient{}
 	for _, client := range []*testClient{host, second, third} {

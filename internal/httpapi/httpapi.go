@@ -53,7 +53,9 @@ type Rooms interface {
 	Join(roomID, playerID string) (*api.Room, *api.Error)
 	// Leave 离开房间。
 	Leave(roomID, playerID string) (*api.Room, *api.Error)
-	// Start 开始对局，仅有房主可调用（README §5）。
+	// Ready 设置玩家的准备标记（仅准备阶段）。
+	Ready(roomID, playerID string, ready bool) (*api.Room, *api.Error)
+	// Start 开始对局，仅有房主可调用（README §5）；要求全员已准备。
 	Start(roomID, playerID string) (*api.Room, *api.Error)
 	// Snapshot 返回房间快照。
 	Snapshot(roomID string) (*api.Room, *api.Error)
@@ -136,6 +138,7 @@ func New(deps Deps) http.Handler {
 	route(http.MethodGet, "/api/v1/rooms/{room_id}", h.protect(h.roomDetail))
 	route(http.MethodPost, "/api/v1/rooms/{room_id}/join", h.protect(h.joinRoom))
 	route(http.MethodPost, "/api/v1/rooms/{room_id}/leave", h.protect(h.leaveRoom))
+	route(http.MethodPost, "/api/v1/rooms/{room_id}/ready", h.protect(h.readyRoom))
 	route(http.MethodPost, "/api/v1/rooms/{room_id}/start", h.protect(h.startRoom))
 	route(http.MethodGet, "/api/v1/rooms/{room_id}/state", h.protect(h.roomState))
 
@@ -455,6 +458,30 @@ func (h *handler) leaveRoom(w http.ResponseWriter, r *http.Request, sess session
 }
 
 // startRoom 开始对局（README §5：仅房主；房主判定在房间管理器里，错误码 NOT_HOST）。
+// readyRoom 处理 POST /api/v1/rooms/{room_id}/ready（README 5.2）。
+//
+// 请求体：{"ready": true}；准备是玩家对自己席位的设置，房主开局要求全员已准备。
+func (h *handler) readyRoom(w http.ResponseWriter, r *http.Request, sess session.Session) {
+	var payload struct {
+		Ready *bool `json:"ready"`
+	}
+	present, badErr := h.decodeJSON(w, r, &payload)
+	if badErr != nil {
+		h.writeError(w, badErr)
+		return
+	}
+	if !present || payload.Ready == nil {
+		h.writeError(w, api.NewError(api.CodeBadMessage, "缺少 ready 字段"))
+		return
+	}
+	updated, apiErr := h.rooms.Ready(r.PathValue("room_id"), sess.PlayerID, *payload.Ready)
+	if apiErr != nil {
+		h.writeError(w, apiErr)
+		return
+	}
+	h.writeData(w, updated)
+}
+
 func (h *handler) startRoom(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	if badErr := h.decodeEmptyBody(w, r); badErr != nil {
 		h.writeError(w, badErr)

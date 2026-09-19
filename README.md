@@ -138,6 +138,7 @@ touranki-server/
 | POST | `/api/v1/rooms` | 是 | 创建房间（创建者成为房主并加入），见 5.2 |
 | GET | `/api/v1/rooms/{room_id}` | 是 | 房间详情（返回 `room` 对象） |
 | POST | `/api/v1/rooms/{room_id}/join` | 是 | 加入房间 |
+| POST | `/api/v1/rooms/{room_id}/ready` | 是 | 设置自己的准备标记：`{"ready": true\|false}`（准备阶段） |
 | POST | `/api/v1/rooms/{room_id}/leave` | 是 | 离开房间（对局中的离开语义待定，见 AGENTS.md OPEN-10） |
 | POST | `/api/v1/rooms/{room_id}/start` | 房主 | 开始对局（Server 调 Core `create` + `start`） |
 | GET | `/api/v1/rooms/{room_id}/state?since_seq=` | 是（房间成员） | 全量状态 + 自己可见的增量事件，见 5.4 |
@@ -198,21 +199,41 @@ touranki-server/
   "max_players": 8,
   "is_public": true,
   "players": [
-    { "player_id": "p-9f2c", "name": "灵梦控", "seat": 0, "online": true }
+    { "player_id": "p-9f2c", "name": "灵梦控", "seat": 0, "online": true, "ready": true }
   ],
   "ruleset": { "mode": "normal", "abilities": true, "reveal_condition": false,
                "short_time": false, "no_deck_refill": false, "hime_kome_adjust": false },
   "game_id": null,
   "created_at": "2026-09-13T12:00:00Z",
   "started_at": null,
-  "finished_at": null
+  "finished_at": null,
+  "turn_player": null,
+  "turn_deadline": null,
+  "result": null
 }
 ```
 
 - `phase`：`waiting`（大厅）/ `running`（对局中）/ `finished`（已结束）；
 - `seat` 按加入顺序 0 起分配，决定座位与行动顺序；
 - `online` 随 WS 连接 / 断开更新；
-- `game_id` 在 `running` / `finished` 阶段非 `null`。
+- `game_id` 在 `running` / `finished` 阶段非 `null`；
+- `ready`：准备标记，准备阶段由玩家自己设置（见 5.5「准备与开局」）；
+- `turn_player` / `turn_deadline`：当前需要行动的人与该回合的时限（RFC3339）。行动者掉线、
+  对局未进行或关闭了回合计时时省略 `turn_deadline`（前端应显示「等待重连」而不是倒计时）；
+- `result`：**Server 侧**的对局结论（目前只有认输：`{"reason":"conceded","cause":"timeout|disconnect",
+  "conceder":"p-9f2c","at":"..."}`）。规则意义上的胜负仍以 `state.result` 为准。
+
+### 5.5 准备与开局（OPEN-10）
+
+- 每名玩家用 `POST /api/v1/rooms/{room_id}/ready` 设置自己的准备标记；新加入的玩家默认未准备。
+- 房主用 `POST /api/v1/rooms/{room_id}/start` 开局，**要求至少在座 3 人且全员已准备**，
+  否则返回 `ROOM_NOT_READY`。
+- 开局后回合计时启动：默认每个回合 60 秒，行动者为**在线**玩家时计时；超时由 Server
+  替该玩家走一步合法动作（有 `pending` 时回应第一个选项；否则移动步骤掷骰、场所/攻击步骤 `pass`）。
+- 同一名玩家的**连续超时**按「自己的回合」计数：同一个回合内的多次超时只记 1 次，玩家自己
+  成功行动后清零；累计 3 次判该玩家认输。
+- 行动者掉线时暂停计时，宽限 120 秒；宽限内重连则恢复计时，宽限用完按掉线判认输。
+- 判认输即房间进入 `finished` 并写入 `result`；Core 的 `state.result` 保持原样（规则胜负未变）。
 
 ### 5.4 状态查询（含断线补齐）
 
@@ -302,6 +323,8 @@ GET /api/v1/rooms/{room_id}/state?since_seq=42
 ### 6.5 推送顺序与去重
 
 - 每条连接内的消息按服务端产生顺序发送；`response` 先于该操作引起的 `state` / `events`；
+- 每次行动后服务端还会推一份 `room` 快照（用于刷新 `turn_deadline` 等回合信息）；
+  倒计时由前端用绝对时间自行渲染，服务端不按秒推送；
 - `seq` 来自 Core，对局内单调递增；`state.seq` 与 `events[].seq` 可用于去重；
 - 重连流程：重新 `auth` → 收 `welcome`（含房间快照）→ 可选发 `sync {since_seq}` → 服务端补发 `state` 与遗漏的 `events`。
 
@@ -351,6 +374,7 @@ GET /api/v1/rooms/{room_id}/state?since_seq=42
 | `ROOM_NOT_FOUND` | 404 | 房间不存在 |
 | `ROOM_FULL` | 409 | 房间已满 |
 | `ROOM_STARTED` | 409 | 对局已开始，不能再加入 / 改配置 |
+| `ROOM_NOT_READY` | 409 | 还有玩家没有准备，不能开局 |
 | `ALREADY_IN_ROOM` | 409 | 已在其它房间（同时只能在一个房间） |
 | `NOT_IN_ROOM` | 409 | 不在该房间内 |
 | `NOT_HOST` | 403 | 仅房主可操作 |
@@ -402,6 +426,9 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | `POST /api/v1/rooms` 的 `ruleset` | 只校验它是 JSON 对象，字节原样透传；缺省或 `null` 时补齐为 `{}`（Core 对缺失 ruleset 会 panic） |
 | 离开房间（OPEN-10） | 未开局：移除席位、重排座位、房主移交、空房删除；进行中：只标记离线并保留席位 |
 | 每位玩家的连接 | 同时只保留一条实时连接，新连接顶掉旧连接（§6.2） |
+| 回合计时（OPEN-10） | 只对「在线行动者」计时；超时由 Server 代打一步合法动作（合法性仍由 Core 判定） |
+| 超时计数（OPEN-10） | 按玩家自己的回合计：同一回合内多次超时只记 1 次，玩家自己行动后清零 |
+| 认输（OPEN-10） | 房间进入 `finished` 并写 `Room.Result`；Core 的 `state.result` 不变（Server 侧结论） |
 
 环境变量（v1 初始化值）：
 
@@ -411,6 +438,9 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | `TOURANKI_LOG_LEVEL` | `info` | debug / info / warn / error |
 | `TOURANKI_LOG_FORMAT` | `json` | json / console |
 | `TOURANKI_ALLOWED_ORIGINS` | 空（同源） | CORS 白名单，逗号分隔；开发环境可设 `http://localhost:5173` |
+| `TOURANKI_TURN_TIMEOUT` | `60s` | 单个回合的时限；`0` 关闭回合计时（Go duration 语法） |
+| `TOURANKI_TIMEOUT_STRIKES` | `3` | 判认输所需的连续超时次数（按玩家自己的回合计） |
+| `TOURANKI_DISCONNECT_GRACE` | `120s` | 行动者掉线后的宽限时间，期间暂停计时 |
 
 ---
 
@@ -421,7 +451,7 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | OPEN-1 | Core 的 module 接入方式（replace / 发布路径） | 待定 |
 | OPEN-5 | 对局持久化（Server 是否提供落盘 Store） | 待定 |
 | OPEN-9 | 正式账号体系（替代游客 token） | 待定 |
-| OPEN-10 | 房间规则：准备流程、回合计时、掉线宽限 / 认输语义 | 部分落地：v1 的离开语义已固定（见 §11 表），准备流程 / 计时 / 认输仍待定 |
+| OPEN-10 | 房间规则：准备流程、回合计时、掉线宽限 / 认输语义 | **已落地**：准备流程与开局门槛、回合计时与超时代打、掉线宽限、认输结算见 §5.5 与 §11 表；「认输」目前只在 Server 侧成立（Core 无对应动作） |
 | OPEN-11 | 观战与回放通道 | 待定；Core 协议已预留观战查询语义（`state` 的 `viewer` 非对局玩家时仅返回公开信息，见 Core README 4.9） |
 
 > 其余项目级待定项见 `.pi/agent/AGENTS.md` 第八节。本文件新增的未决协议细节也登记到上表（编号沿用 OPEN 序列）。
@@ -433,4 +463,5 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | 版本 | 日期 | 变更 | 作者 |
 | :---: | :---: | :--- | :---: |
 | v0.1 | 2026-09-13 | 初稿：定位边界、Core 调用约定、HTTP / WS 协议、分发与隐私规则、错误码、版本策略 | 一撮灰 |
+| v0.3 | 2026-09-19 | OPEN-10：准备流程与开局门槛（`/ready`、`ROOM_NOT_READY`）、回合计时与超时代打、掉线宽限、认输结算；`room` 对象新增 `ready` / `turn_player` / `turn_deadline` / `result`，新增三个计时环境变量 | Nakanomk |
 | v0.2 | 2026-09-18 | 落地 v1 实现：新增 `internal/{api,config,session,room,httpapi,ws}` 与 `cmd/touranki-server`；补 §3 实际结构、§11 验收命令与未定项选择 | Nakanomk |

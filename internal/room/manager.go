@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -51,7 +52,20 @@ type Options struct {
 	Now func() time.Time
 	// NewID 可注入 id 生成器；为空取 crypto/rand。
 	NewID func(prefix string) string
+	// TurnTimeout 是单个回合的时限；<=0 表示关闭回合计时。默认 60 秒。
+	TurnTimeout time.Duration
+	// TimeoutStrikes 是判认输所需的连续超时次数；<=0 时取默认值 3。
+	TimeoutStrikes int
+	// DisconnectGrace 是行动者掉线后的宽限时间；<=0 时取默认值 120 秒。
+	DisconnectGrace time.Duration
 }
+
+// 回合计时的默认值（README §11 的实现选择）。
+const (
+	defaultTurnTimeout     = 60 * time.Second
+	defaultTimeoutStrikes  = 3
+	defaultDisconnectGrace = 120 * time.Second
+)
 
 // Manager 管理全部房间、成员席位与 Core 调用。
 //
@@ -74,6 +88,10 @@ type Manager struct {
 
 	sinkMu sync.RWMutex
 	sink   Sink
+
+	turnTimeout     time.Duration
+	timeoutStrikes  int
+	disconnectGrace time.Duration
 }
 
 // room 是一个房间的完整状态。
@@ -95,6 +113,17 @@ type room struct {
 	createdAt time.Time
 	startedAt *time.Time
 	endedAt   *time.Time
+
+	// 回合状态（由每次 Core 响应刷新，供计时器与快照使用）。
+	turnPlayer   string
+	turnStep     string
+	round        int
+	pendingRaw   json.RawMessage
+	pendingTo    string
+	deadline     time.Time
+	offlineSince time.Time
+	// result 是 Server 侧的对局结论（认输）。
+	result *api.RoomResult
 }
 
 // member 是一个席位。
@@ -102,6 +131,13 @@ type member struct {
 	playerID string
 	name     string
 	seat     int
+	// ready 是准备标记：准备阶段由玩家自己设置，房主开局要求全员就绪。
+	ready bool
+	// timeouts 是连续超时次数；同一个自己的回合内最多记 1 次（一个回合有多个步骤），
+	// 玩家自己成功行动后清零（OPEN-10：连续超时判认输）。
+	timeouts int
+	// lastStrikeRound 是最后一次被记超时的轮次，用于「同一个自己的回合只记一次」。
+	lastStrikeRound int
 }
 
 // New 构造房间管理器。
@@ -121,6 +157,21 @@ func New(opts Options) *Manager {
 	if opts.Core == nil {
 		panic("room: Options.Core is required")
 	}
+	turnTimeout := opts.TurnTimeout
+	if turnTimeout == 0 {
+		turnTimeout = defaultTurnTimeout
+	}
+	if turnTimeout < 0 {
+		turnTimeout = 0 // 负值表示关闭回合计时
+	}
+	strikes := opts.TimeoutStrikes
+	if strikes <= 0 {
+		strikes = defaultTimeoutStrikes
+	}
+	grace := opts.DisconnectGrace
+	if grace <= 0 {
+		grace = defaultDisconnectGrace
+	}
 	return &Manager{
 		rooms:    make(map[string]*room),
 		byPlayer: make(map[string]string),
@@ -129,6 +180,10 @@ func New(opts Options) *Manager {
 		logger:   logger,
 		now:      now,
 		newID:    newID,
+
+		turnTimeout:     turnTimeout,
+		timeoutStrikes:  strikes,
+		disconnectGrace: grace,
 	}
 }
 
@@ -224,7 +279,7 @@ func (m *Manager) Join(roomID, playerID string) (*api.Room, *api.Error) {
 	if len(created.members) >= created.maxPlayers {
 		return nil, api.NewError(api.CodeRoomFull, "房间已满")
 	}
-	created.members = append(created.members, member{playerID: playerID, name: m.nameOf(playerID), seat: len(created.members)})
+	created.members = append(created.members, member{playerID: playerID, name: m.nameOf(playerID), seat: len(created.members), ready: false})
 	m.byPlayer[playerID] = roomID
 	m.pushRoom(created)
 	snapshot := m.snapshot(created)
@@ -305,6 +360,9 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 	if len(created.members) < MinPlayers {
 		return nil, api.NewError(api.CodeBadMessage, "至少需要 3 名玩家才能开始")
 	}
+	if notReady := created.notReadyMembers(); len(notReady) > 0 {
+		return nil, api.NewError(api.CodeRoomNotReady, "还有玩家没有准备："+strings.Join(notReady, "、"))
+	}
 
 	gameID := m.newID("g")
 	players := make([]map[string]any, 0, len(created.members))
@@ -351,6 +409,7 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 	created.phase = api.PhaseRunning
 	created.startedAt = &startedAt
 	created.seq = startState.seq
+	m.armDeadline(created, startState)
 	m.pushRoom(created)
 	m.pushOutcome(created, startState)
 	snapshot := m.snapshot(created)
@@ -374,6 +433,15 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 // 注意事项：无论成功失败，本方法都会自行投递 `response` 消息，并保证它先于该操作
 // 引起的 `state` / `events`（README 6.5）。失败不改变任何状态（Core 保证）。
 func (m *Manager) Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage) *api.Error {
+	return m.applyAction(ctx, roomID, playerID, requestID, action, false)
+}
+
+// applyAction 是 Action 的内部实现。
+//
+// 参数：
+//   - autoPlayed bool：true 表示这是超时后的代打 —— 代打不计入「成功行动」，
+//     因此不会清零该玩家的连续超时计数。
+func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage, autoPlayed bool) *api.Error {
 	created, apiErr := m.lookup(roomID)
 	if apiErr != nil {
 		return apiErr
@@ -406,13 +474,21 @@ func (m *Manager) Action(ctx context.Context, roomID, playerID, requestID string
 		return nil
 	}
 	created.seq = result.seq
+	if !autoPlayed {
+		if current, ok := created.memberOf(playerID); ok {
+			current.timeouts = 0 // 玩家自己的成功行动清零「连续超时」
+		}
+	}
 	m.pushOutcome(created, result)
 	if result.finished && created.phase != api.PhaseFinished {
 		endedAt := m.now()
 		created.phase = api.PhaseFinished
 		created.endedAt = &endedAt
 		m.pushRoom(created)
+		return nil
 	}
+	m.armDeadline(created, result)
+	m.pushRoom(created) // 刷新回合时限（前端据此渲染倒计时）
 	return nil
 }
 
@@ -572,6 +648,7 @@ func (m *Manager) snapshot(created *room) *api.Room {
 			Name:     existing.name,
 			Seat:     existing.seat,
 			Online:   m.sessions != nil && m.sessions.IsOnline(existing.playerID),
+			Ready:    existing.ready,
 		})
 	}
 	snapshot := &api.Room{
@@ -586,6 +663,14 @@ func (m *Manager) snapshot(created *room) *api.Room {
 		CreatedAt:    created.createdAt,
 		StartedAt:    created.startedAt,
 		FinishedAt:   created.endedAt,
+		TurnPlayer:   created.turnPlayer,
+		Result:       created.result,
+	}
+	// 回合时限只在「进行中、未认输、行动者在线」时给出：掉线期间客户端应显示等待重连。
+	if created.phase == api.PhaseRunning && created.result == nil && !created.deadline.IsZero() &&
+		(m.sessions == nil || m.sessions.IsOnline(created.turnPlayer)) {
+		deadline := created.deadline
+		snapshot.TurnDeadline = &deadline
 	}
 	if created.gameID != "" {
 		gameID := created.gameID
@@ -650,4 +735,226 @@ func randomID(prefix string) string {
 		panic("room: crypto/rand unavailable: " + err.Error())
 	}
 	return prefix + "-" + hex.EncodeToString(buf)
+}
+
+// Ready 设置玩家的准备标记（仅准备阶段；进行中返回 ROOM_STARTED）。
+//
+// 返回值：更新后的房间快照；调用失败时为错误码。
+func (m *Manager) Ready(roomID, playerID string, ready bool) (*api.Room, *api.Error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	created, ok := m.rooms[roomID]
+	if !ok {
+		return nil, errRoomNotFound()
+	}
+
+	created.mu.Lock()
+	defer created.mu.Unlock()
+	if created.phase != api.PhaseWaiting {
+		return nil, api.NewError(api.CodeRoomStarted, "对局已经开始")
+	}
+	current, seated := created.memberOf(playerID)
+	if !seated {
+		return nil, api.NewError(api.CodeNotInRoom, "你不在该房间内")
+	}
+	current.ready = ready
+	m.pushRoom(created)
+	m.logger.Info("room ready changed", zap.String("room_id", roomID), zap.String("player_id", playerID), zap.Bool("ready", ready))
+	return m.snapshot(created), nil
+}
+
+// Tick 推进所有进行中房间的回合计时。
+//
+// 参数：
+//   - now time.Time：当前时刻（由调用方注入，测试可直接喂时间）。
+//
+// 注意事项：由 main 的 1 秒 ticker 调用；超时的处理是「替行动者走一步合法动作」，
+// 不改变 Core 的权威性（合法性仍由 Core 判定，非法代打只会被拒并记录）。
+func (m *Manager) Tick(now time.Time) {
+	for _, created := range m.runningRooms() {
+		m.tickRoom(created, now)
+	}
+}
+
+// runningRooms 返回全部房间指针的快照（不加房间锁）。
+func (m *Manager) runningRooms() []*room {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rooms := make([]*room, 0, len(m.rooms))
+	for _, created := range m.rooms {
+		rooms = append(rooms, created)
+	}
+	return rooms
+}
+
+// tickRoom 处理单个房间的计时：掉线宽限、回合超时与认输判定。
+func (m *Manager) tickRoom(created *room, now time.Time) {
+	created.mu.Lock()
+	if created.phase != api.PhaseRunning || created.result != nil || created.deadline.IsZero() || created.turnPlayer == "" {
+		created.mu.Unlock()
+		return
+	}
+	actor := created.turnPlayer
+	step := created.turnStep
+	online := m.sessions == nil || m.sessions.IsOnline(actor)
+
+	if !online {
+		// 掉线宽限：期间不计超时，等重连；宽限用完按认输处理。
+		if created.offlineSince.IsZero() {
+			created.offlineSince = now
+			created.mu.Unlock()
+			m.pushRoom(created)
+			m.logger.Info("turn paused: actor offline", zap.String("room_id", created.id), zap.String("player_id", actor))
+			return
+		}
+		expired := now.Sub(created.offlineSince) >= m.disconnectGrace
+		created.mu.Unlock()
+		if expired {
+			m.concede(created, actor, "disconnect")
+		}
+		return
+	}
+	if !created.offlineSince.IsZero() {
+		created.offlineSince = time.Time{}
+	}
+	if now.Before(created.deadline) {
+		created.mu.Unlock()
+		return
+	}
+
+	action, ok := created.autoAction()
+	created.mu.Unlock()
+	if !ok {
+		// 引擎不该停在需要行动却没有合法代打动作的步骤上：只顺延时限并记录，不计数。
+		created.mu.Lock()
+		created.deadline = now.Add(m.turnTimeout)
+		created.mu.Unlock()
+		m.logger.Warn("turn timeout without a legal auto action",
+			zap.String("room_id", created.id), zap.String("player_id", actor), zap.String("step", step))
+		return
+	}
+
+	m.logger.Info("turn timeout: auto play",
+		zap.String("room_id", created.id), zap.String("player_id", actor), zap.String("step", step))
+	if apiErr := m.applyAction(context.Background(), created.id, actor, m.newID("c"), action, true); apiErr != nil {
+		m.logger.Warn("auto play failed", zap.String("room_id", created.id), zap.Error(apiErr))
+	}
+
+	created.mu.Lock()
+	current, seated := created.memberOf(actor)
+	if !seated || created.result != nil || created.phase != api.PhaseRunning {
+		created.mu.Unlock()
+		return
+	}
+	// 同一回合内多次超时只记一次：一个回合有移动/场所/攻击多个步骤。
+	if current.lastStrikeRound != created.round {
+		current.timeouts++
+		current.lastStrikeRound = created.round
+	}
+	strikes := current.timeouts
+	created.mu.Unlock()
+
+	if strikes >= m.timeoutStrikes {
+		m.concede(created, actor, "timeout")
+	}
+}
+
+// autoAction 返回替行动者走一步的合法动作。
+//
+// 规则：有 pending 时回应其第一个选项；否则移动步骤掷骰、场所与攻击步骤放弃（pass）。
+//
+// 注意事项：调用方必须持有 created.mu；返回 false 表示当前步骤没有可代打的动作。
+func (created *room) autoAction() (json.RawMessage, bool) {
+	if created.pendingTo != "" && len(created.pendingRaw) > 0 {
+		var prompt struct {
+			PromptID string `json:"prompt_id"`
+			Options  []struct {
+				Value json.RawMessage `json:"value"`
+			} `json:"options"`
+		}
+		if err := json.Unmarshal(created.pendingRaw, &prompt); err != nil || prompt.PromptID == "" || len(prompt.Options) == 0 {
+			return nil, false
+		}
+		payload, err := json.Marshal(map[string]any{
+			"type":      "respond",
+			"prompt_id": prompt.PromptID,
+			"value":     prompt.Options[0].Value,
+		})
+		if err != nil {
+			return nil, false
+		}
+		return payload, true
+	}
+	switch created.turnStep {
+	case "move":
+		return json.RawMessage(`{"type":"move","mode":"dice"}`), true
+	case "area", "attack":
+		return json.RawMessage(`{"type":"pass"}`), true
+	}
+	return nil, false
+}
+
+// concede 以「认输」结束房间。
+//
+// 注意事项：这是 Server 侧的结论（原因与认输者记在 Room.Result 上）；Core 的
+// state.result 保持原样，规则意义上的胜负仍由 Core 给出。房间进入 finished 后
+// 不再接受行动，也不再计时。
+func (m *Manager) concede(created *room, playerID, cause string) {
+	created.mu.Lock()
+	defer created.mu.Unlock()
+	if created.result != nil || created.phase != api.PhaseRunning {
+		return
+	}
+	endedAt := m.now()
+	created.phase = api.PhaseFinished
+	created.endedAt = &endedAt
+	created.deadline = time.Time{}
+	created.offlineSince = time.Time{}
+	created.result = &api.RoomResult{Reason: "conceded", Cause: cause, Conceder: playerID, At: endedAt}
+	m.pushRoom(created)
+	m.logger.Info("room conceded",
+		zap.String("room_id", created.id), zap.String("player_id", playerID), zap.String("cause", cause))
+}
+
+// armDeadline 用一次 Core 结果的回合信息刷新计时状态。
+//
+// 注意事项：行动者是「有 pending 时待回应的人，否则是当前回合玩家」；对局结束、
+// 未在进行中或关闭了回合计时时清空时限。调用方必须持有 created.mu。
+func (m *Manager) armDeadline(created *room, result outcome) {
+	actor := result.pendingTo
+	if actor == "" {
+		actor = result.turnPlayer
+	}
+	created.turnPlayer = actor
+	created.turnStep = result.turnStep
+	created.round = result.round
+	created.pendingRaw = result.pending
+	created.pendingTo = result.pendingTo
+	if created.phase != api.PhaseRunning || result.finished || actor == "" || m.turnTimeout <= 0 {
+		created.deadline = time.Time{}
+		return
+	}
+	created.deadline = m.now().Add(m.turnTimeout)
+	created.offlineSince = time.Time{}
+}
+
+// memberOf 返回成员指针（可直接改字段）；调用方必须持有 created.mu。
+func (created *room) memberOf(playerID string) (*member, bool) {
+	for index := range created.members {
+		if created.members[index].playerID == playerID {
+			return &created.members[index], true
+		}
+	}
+	return nil, false
+}
+
+// notReadyMembers 返回尚未准备的成员名；调用方必须持有 created.mu。
+func (created *room) notReadyMembers() []string {
+	names := make([]string, 0, len(created.members))
+	for _, existing := range created.members {
+		if !existing.ready {
+			names = append(names, existing.name)
+		}
+	}
+	return names
 }
