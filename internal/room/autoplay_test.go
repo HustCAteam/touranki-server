@@ -133,6 +133,10 @@ func TestTimeoutWithoutLegalAutoPlayDoesNotStrike(t *testing.T) {
 	target.mu.Lock()
 	target.turnPlayer = idle
 	target.turnStep = "no_such_step"
+	// 开局落位可能留下 choose_place 询问：这里要考察的是「没有候选动作」这条路径，
+	// 所以把 pending 一并清掉（有 pending 时代打会去回应它）。
+	target.pendingTo = ""
+	target.pendingRaw = nil
 	beforeSeq := target.seq
 	beforeDeadline := target.deadline
 	target.mu.Unlock()
