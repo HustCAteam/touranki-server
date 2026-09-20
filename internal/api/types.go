@@ -167,6 +167,11 @@ type RoomState struct {
 	Private json.RawMessage `json:"private"`
 	Pending json.RawMessage `json:"pending"`
 	Events  json.RawMessage `json:"events,omitempty"`
+	// LegalActions 是该收件人此刻可以提交的全部 action（Core 按收件人枚举，前端原样回发）；
+	// 空数组表示此刻只能等待（README 5.4）。
+	LegalActions json.RawMessage `json:"legal_actions,omitempty"`
+	// WaitingFor 是当前 pending 询问的归属玩家；没有询问时为空（省略）。
+	WaitingFor string `json:"waiting_for,omitempty"`
 }
 
 // ClientMessage 是客户端 → 服务端的 WebSocket 消息（README 6.3）。
@@ -197,6 +202,11 @@ type ServerMessage struct {
 	State   json.RawMessage `json:"state,omitempty"`
 	Private json.RawMessage `json:"private"`
 	Pending json.RawMessage `json:"pending"`
+	// LegalActions 是该收件人此刻可以提交的全部 action（Core 按收件人枚举，前端原样回发）；
+	// 空数组表示此刻只能等待（README 6.3）。
+	LegalActions json.RawMessage `json:"legal_actions,omitempty"`
+	// WaitingFor 是当前 pending 询问的归属玩家；没有询问时为空（省略）。
+	WaitingFor string `json:"waiting_for,omitempty"`
 
 	// events
 	Events json.RawMessage `json:"events,omitempty"`

@@ -600,7 +600,15 @@ func (h *Hub) sendState(c *conn, roomID string, sinceSeq *int64) {
 		return
 	}
 	seq := state.Seq
-	c.send(api.ServerMessage{Type: api.MsgState, Seq: &seq, State: state.State, Private: state.Private, Pending: state.Pending})
+	c.send(api.ServerMessage{
+		Type:         api.MsgState,
+		Seq:          &seq,
+		State:        state.State,
+		Private:      state.Private,
+		Pending:      state.Pending,
+		LegalActions: state.LegalActions,
+		WaitingFor:   state.WaitingFor,
+	})
 	if sinceSeq != nil && hasJSON(state.Events) {
 		c.send(api.ServerMessage{Type: api.MsgEvents, Seq: &seq, Events: state.Events})
 	}

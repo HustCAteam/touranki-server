@@ -435,11 +435,23 @@ func (panickingEngine) Handle(context.Context, []byte) ([]byte, error) {
 	panic("core boom")
 }
 
+func (panickingEngine) LegalActions(string, string) ([]tourankicore.LegalAction, error) {
+	panic("core boom")
+}
+
 // TestCorePanicIsContained 覆盖进程内 Core 发生 panic 时的兜底：Server 必须活着。
 func TestCorePanicIsContained(t *testing.T) {
 	bridge := &coreBridge{core: panickingEngine{}, logger: zap.NewNop()}
 	if _, err := bridge.handle(context.Background(), []byte(`{"protocol":1}`)); err == nil {
 		t.Fatal("expected the bridge to contain the core panic and return an error")
+	}
+	// 合法动作枚举同样要兜住 panic，并且照样给出可下发的空数组（前端不需要处理 null）。
+	actions, err := bridge.legalActions("g-1", "p-1")
+	if err == nil {
+		t.Fatal("expected the bridge to contain the core panic and return an error")
+	}
+	if string(actions) != "[]" {
+		t.Errorf("legal actions = %s, want []", actions)
 	}
 }
 

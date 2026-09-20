@@ -249,9 +249,15 @@ GET /api/v1/rooms/{room_id}/state?since_seq=42
 ```
 
 - `since_seq` 可选；不传时只返回全量状态。
-- 返回 `data`：`room`、`seq`、`state`、`private`、`pending`、`events`（字段含义与 6.3 的 WS 消息一致）。
+- 返回 `data`：`room`、`seq`、`state`、`private`、`pending`、`legal_actions`、`waiting_for`、`events`
+  （字段含义与 6.3 的 WS 消息一致）。
   `events` 只在带 `since_seq` 时出现（**`since_seq=0` 即「补齐自己可见的全部历史事件」**，前端进房、
   刷新后据此回放卷物）；不带 `since_seq` 时该字段省略。
+- `legal_actions` 是**该收件人此刻可以合法提交的全部 action**（Core 按收件人枚举，见 Core README §2 的
+  `LegalActions`）：
+  元素形状与 `action` 完全一致，前端原样回发即可（`request_id` 自行补）；空数组 `[]` 表示此刻只能等待
+  （例如别人正在处理 `pending` 询问）。`waiting_for` 是当前 `pending` 询问的归属玩家，没有询问时省略。
+  两者都按收件人算 —— 询问归属者能回应、其他人只能等待，因此**同一房间不同玩家拿到的列表不同**。
 
 ---
 
@@ -294,7 +300,7 @@ GET /api/v1/rooms/{room_id}/state?since_seq=42
 | :--- | :--- | :--- |
 | `welcome` | `player_id`、`name`、`frontend_protocol`、`server_time` | 鉴权成功 |
 | `room` | `room` | 房间快照（成员 / 在线 / 阶段变化） |
-| `state` | `seq`、`state`、`private`、`pending` | 对局全量快照；`private` / `pending` 只含**本人**信息，没有时为 `null` |
+| `state` | `seq`、`state`、`private`、`pending`、`legal_actions`、`waiting_for` | 对局全量快照；`private` / `pending` 只含**本人**信息，没有时为 `null`；`legal_actions` 是**本人**此刻可提交的全部 action（空数组＝只能等待），`waiting_for` 是当前询问的归属玩家（无询问时省略） |
 | `events` | `seq`、`events` | 本人可见的增量事件（public + 发给本人的 private） |
 | `response` | `request_id`、`ok`、`error` | 对某条 `action` 的应答（不入状态） |
 | `pong` | `ts` | 心跳应答 |
@@ -313,8 +319,20 @@ GET /api/v1/rooms/{room_id}/state?since_seq=42
 { "type": "state", "seq": 7,
   "state": { "phase": "running", "turn": { "player": "p-9f2c", "step": "area", "extra_turns": 0 } },
   "private": { "role_card": { "id": "reimu", "name": "博丽灵梦", "camp": "jiki", "hp": 11 } },
-  "pending": null }
+  "pending": null,
+  "legal_actions": [
+    { "type": "area", "place": "eientei", "mode": "damage", "target": "p-3" },
+    { "type": "area", "place": "eientei", "mode": "heal", "target": "p-9f2c" },
+    { "type": "pass" }
+  ] }
 ```
+
+- `legal_actions` / `waiting_for` **按收件人算**：上例是行动者收到的；同一时刻房间里的其他人收到的是
+  `"legal_actions": []`（只能等待，除非他们自己有 `pending` 要回应）；
+- `waiting_for` 只在存在 `pending` 询问时出现，值为该询问的归属玩家（如 `"waiting_for": "p-3"`）；
+  没有询问时该字段省略（等价于空串）；
+- 前端只需渲染 `legal_actions` 里的操作，把它们**原样**作为 `action` 发回（`request_id` 自行补充），
+  不需要自己判断规则、也不需要靠试错 —— 列表里的每一条都保证会被 Core 接受。
 
 ```json
 // → 回应待处理选择
@@ -472,6 +490,7 @@ WS `action` 的失败直接在 `response.error` 中返回 Core 的错误码（�
 | 版本 | 日期 | 变更 | 作者 |
 | :---: | :---: | :--- | :---: |
 | v0.1 | 2026-09-13 | 初稿：定位边界、Core 调用约定、HTTP / WS 协议、分发与隐私规则、错误码、版本策略 | 一撮灰 |
+| v0.7 | 2026-09-20 | state 消息与 `GET /state` 新增 `legal_actions`（Core 按收件人枚举的「此刻可提交的全部 action」，空数组＝只能等待）与 `waiting_for`（当前 `pending` 的归属玩家）：前端只按这份列表提供操作、原样回发，不再复制规则或试错（§5.4、§6.3、§6.4） | Nakanomk |
 | v0.6 | 2026-09-19 | 移除内嵌调试客户端（`cmd/touranki-server/web/`、`Deps.Static`、`GET /` 静态托管）：它只用于本轮后端验证，正式前端另起仓库；`/api/` 路径行为完全不变 | Nakanomk |
 | v0.5 | 2026-09-19 | 超时代打改为「候选动作依次尝试」（按 `state.turn.legal_attack_targets` 组目标、「射程内全体」兜底、「必须攻击」时替玩家打出攻击），且只有 Core **真的接受**该动作才记超时；`GET /` 的调试客户端默认不再全知、输入不全会就地提示 | Nakanomk |
 | v0.4 | 2026-09-19 | 内嵌调试客户端与静态托管（§5.6、OPEN-12）：`GET /` 托管 `cmd/touranki-server/web/`，一页热座试玩；根路径只影响未注册路径，`/api/` 前缀行为不变 | Nakanomk |

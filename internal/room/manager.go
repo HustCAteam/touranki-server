@@ -524,7 +524,8 @@ func (m *Manager) State(roomID, playerID string, sinceSeq *int64) (*api.RoomStat
 	}
 	snapshot := m.snapshot(created)
 	if created.gameID == "" {
-		return &api.RoomState{Room: snapshot}, nil
+		// 尚未开局：没有任何属于玩家的对局内操作（README 5.4 的 legal_actions 为空数组）。
+		return &api.RoomState{Room: snapshot, LegalActions: legalActionsEmpty}, nil
 	}
 
 	action, err := json.Marshal(map[string]any{"type": "state", "viewer": playerID, "since_seq": sinceSeq})
@@ -544,7 +545,15 @@ func (m *Manager) State(roomID, playerID string, sinceSeq *int64) (*api.RoomStat
 		return nil, result.err
 	}
 
-	view := &api.RoomState{Room: snapshot, Seq: result.seq, State: result.state, Private: result.views[playerID].Private}
+	// 合法动作与询问归属都按**收件人**算（README 5.4）：pending 归属者能回应，其他人只能等待。
+	view := &api.RoomState{
+		Room:         snapshot,
+		Seq:          result.seq,
+		State:        result.state,
+		Private:      result.views[playerID].Private,
+		LegalActions: m.legalActionsFor(created.gameID, playerID),
+		WaitingFor:   result.pendingTo,
+	}
 	if result.pendingTo == playerID {
 		view.Pending = result.pending
 	}
@@ -700,10 +709,19 @@ func (m *Manager) pushRoom(created *room) {
 
 // pushOutcome 按收件人切分并投递 state / events。
 //
-// 注意事项：调用方必须持有 created.mu。
+// 注意事项：调用方必须持有 created.mu。state 消息另带两项按收件人算的信息（README 6.3）：
+// legal_actions（该收件人此刻能提交的全部 action）与 waiting_for（当前询问的归属玩家）。
 func (m *Manager) pushOutcome(created *room, result outcome) {
 	for _, existing := range created.members {
-		for _, message := range messagesFor(result, existing.playerID) {
+		messages := messagesFor(result, existing.playerID)
+		for index := range messages {
+			if messages[index].Type != api.MsgState {
+				continue
+			}
+			messages[index].LegalActions = m.legalActionsFor(created.gameID, existing.playerID)
+			messages[index].WaitingFor = result.pendingTo
+		}
+		for _, message := range messages {
 			m.deliver(existing.playerID, message)
 		}
 	}
@@ -718,6 +736,28 @@ func (m *Manager) deliver(playerID string, message api.ServerMessage) {
 		return
 	}
 	sink.Deliver(playerID, message)
+}
+
+// legalActionsFor 取某收件人此刻可以合法提交的 action 列表（README 5.4 / 6.3）。
+//
+// 参数：
+//   - gameID string：对局 id。
+//   - playerID string：收件玩家 id。
+//
+// 返回值：可直接下发的 JSON 数组；Core 不可用（含 panic）时返回空数组并记日志。
+//
+// 注意事项：合法动作是按**收件人**算的（pending 归属者能回应、其他人只能等待），
+// 因此绝不能给全房间复用同一份列表。
+func (m *Manager) legalActionsFor(gameID, playerID string) json.RawMessage {
+	actions, err := m.bridge.legalActions(gameID, playerID)
+	if err != nil {
+		m.logger.Warn("legal actions unavailable",
+			zap.String("game_id", gameID),
+			zap.String("player_id", playerID),
+			zap.Error(err),
+		)
+	}
+	return actions
 }
 
 // seatOf 返回成员席位；调用方必须持有 created.mu。

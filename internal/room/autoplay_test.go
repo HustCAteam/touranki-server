@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	tourankicore "touranki-core"
 
 	"touranki-server/internal/session"
 )
@@ -233,6 +234,14 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 	return []byte(fmt.Sprintf(
 		`{"protocol":1,"request_id":%q,"game_id":%q,"seq":1,"ok":true,"state":%s,"pending":null,"events":[]}`,
 		parsed.RequestID, parsed.GameID, state)), nil
+}
+
+// LegalActions 为脚本假引擎给出「没有可提交动作」的默认值。
+//
+// 注意事项：代打（autoActions）走的是 Core 状态里的 turn.step / pending，
+// 不依赖合法动作列表；这里只需满足 coreEngine 接口。
+func (c *scriptedCore) LegalActions(string, string) ([]tourankicore.LegalAction, error) {
+	return nil, nil
 }
 
 // state 组装一份「进行中」的状态（调用方需持有锁）。

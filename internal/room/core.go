@@ -12,16 +12,28 @@ import (
 
 	"go.uber.org/zap"
 
+	tourankicore "touranki-core"
+
 	"touranki-server/internal/api"
 )
 
-// coreEngine 是 Core 门面里 Server 需要的全部能力：字节进、字节出。
+// coreEngine 是 Core 门面里 Server 需要的全部能力：字节进、字节出 + 合法动作枚举。
 //
 // 注意事项：抽成接口是为了让测试能注入会 panic / 报错的实现，验证进程内调用的
 // 兜底路径（Core 是进程内库，它崩就是 Server 崩）。生产路径传 *tourankicore.Core。
 type coreEngine interface {
 	Handle(ctx context.Context, req []byte) ([]byte, error)
+	// LegalActions 返回某玩家此刻可以合法提交的全部 action（Core README 4.10）。
+	//
+	// 注意事项：它是 Server「不复制规则」的抓手 —— 前端只按这份列表提供操作，
+	// 因此这里按收件人逐个调用，不做跨玩家合并。
+	LegalActions(gameID, playerID string) ([]tourankicore.LegalAction, error)
 }
+
+// legalActionsEmpty 是无合法动作时下发的形状：空数组（前端据此渲染「只能等待」）。
+//
+// 注意事项：不能下发 JSON null —— 前端要区分「空列表」与「字段缺失」。
+var legalActionsEmpty = json.RawMessage(`[]`)
 
 // coreBridge 是 Server 调用 Core 的唯一入口（README §2）。
 //
@@ -145,6 +157,45 @@ func (b *coreBridge) handle(ctx context.Context, payload []byte) (raw []byte, er
 		}
 	}()
 	return b.core.Handle(ctx, payload)
+}
+
+// legalActions 枚举某收件人此刻可以合法提交的全部 action，并编码成可直接下发的 JSON 数组。
+//
+// 参数：
+//   - gameID string：对局 id。
+//   - playerID string：收件玩家 id。
+//
+// 返回值：
+//   - json.RawMessage：合法动作数组；枚举失败（对局不存在 / Core panic）时为空数组，
+//     派发状态消息不因为这一项失败而中断。
+//   - error：枚举失败的原因，供调用方记日志。
+//
+// 注意事项：与 handle 一样兜住 panic —— Core 是进程内库，它的一次 panic 会带走整个 Server。
+func (b *coreBridge) legalActions(gameID, playerID string) (json.RawMessage, error) {
+	actions, err := b.legal(gameID, playerID)
+	if err != nil {
+		return legalActionsEmpty, err
+	}
+	if len(actions) == 0 {
+		return legalActionsEmpty, nil
+	}
+
+	encoded, err := json.Marshal(actions)
+	if err != nil {
+		return legalActionsEmpty, fmt.Errorf("room: marshal legal actions: %w", err)
+	}
+	return encoded, nil
+}
+
+// legal 调用 Core 的合法动作枚举并把 panic 转成错误。
+func (b *coreBridge) legal(gameID, playerID string) (actions []tourankicore.LegalAction, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			b.logger.Error("core panicked", zap.Any("panic", recovered))
+			err = fmt.Errorf("room: core panicked: %v", recovered)
+		}
+	}()
+	return b.core.LegalActions(gameID, playerID)
 }
 
 func buildOutcome(parsed coreResponse) (outcome, error) {

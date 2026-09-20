@@ -486,9 +486,11 @@ func TestAuthSubscribesToCurrentRoom(t *testing.T) {
 	h := newHarness(t, nil)
 	sess := h.newSession(t, "灵梦控")
 	h.rooms.useRoom(sess.PlayerID, "r-1a2b", &api.RoomState{
-		Seq:     7,
-		State:   json.RawMessage(`{"phase":"running"}`),
-		Private: json.RawMessage(`{"role_card":"reimu"}`),
+		Seq:          7,
+		State:        json.RawMessage(`{"phase":"running"}`),
+		Private:      json.RawMessage(`{"role_card":"reimu"}`),
+		LegalActions: json.RawMessage(`[{"type":"move","mode":"dice"}]`),
+		WaitingFor:   "p-2",
 	}, nil)
 
 	client := h.authenticate(t, sess.Token)
@@ -512,6 +514,13 @@ func TestAuthSubscribesToCurrentRoom(t *testing.T) {
 	}
 	if string(state.msg.Private) != `{"role_card":"reimu"}` {
 		t.Fatalf("state.private = %s", state.msg.Private)
+	}
+	// README 6.3：补发的 state 消息必须原样带上按收件人算的合法动作与询问归属。
+	if string(state.msg.LegalActions) != `[{"type":"move","mode":"dice"}]` {
+		t.Fatalf("state.legal_actions = %s", state.msg.LegalActions)
+	}
+	if state.msg.WaitingFor != "p-2" {
+		t.Fatalf("state.waiting_for = %q, want p-2", state.msg.WaitingFor)
 	}
 	// README 6.3：state 消息只带 seq/state/private/pending，房间快照由 room 消息负责。
 	if state.msg.Room != nil {
