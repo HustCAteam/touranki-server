@@ -250,6 +250,8 @@ GET /api/v1/rooms/{room_id}/state?since_seq=42
 
 - `since_seq` 可选；不传时只返回全量状态。
 - 返回 `data`：`room`、`seq`、`state`、`private`、`pending`、`events`（字段含义与 6.3 的 WS 消息一致）。
+  `events` 只在带 `since_seq` 时出现（**`since_seq=0` 即「补齐自己可见的全部历史事件」**，前端进房、
+  刷新后据此回放卷物）；不带 `since_seq` 时该字段省略。
 
 ---
 
