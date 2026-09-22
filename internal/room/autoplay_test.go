@@ -61,6 +61,24 @@ func TestAutoActionsAttackStepListsAttackFallbacks(t *testing.T) {
 	}
 }
 
+func TestBotActionsPreferAttackBeforePass(t *testing.T) {
+	created := &room{
+		turnStep:           "attack",
+		legalAttackTargets: []string{"p-2"},
+	}
+
+	actions := created.botActions()
+	if len(actions) != 2 {
+		t.Fatalf("候选数 = %d, want 2：%v", len(actions), actions)
+	}
+	if got := canonicalJSON(t, actions[0]); got != `{"targets":["p-2"],"type":"attack"}` {
+		t.Errorf("Bot 第一候选 = %s, want attack", got)
+	}
+	if got := canonicalJSON(t, actions[1]); got != `{"type":"pass"}` {
+		t.Errorf("Bot 最后候选 = %s, want pass 回退", got)
+	}
+}
+
 // TestAutoActionsOtherSteps 覆盖其余步骤的候选：移动掷骰、场所放弃、有 pending 时回应第一个选项。
 func TestAutoActionsOtherSteps(t *testing.T) {
 	tests := []struct {

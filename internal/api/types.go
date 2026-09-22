@@ -94,6 +94,7 @@ type RoomPlayer struct {
 	Name     string `json:"name"`
 	Seat     int    `json:"seat"`
 	Online   bool   `json:"online"`
+	Bot      bool   `json:"bot,omitempty"`
 	// Ready 是「准备就绪」标记：准备阶段（waiting）里由玩家自己设置，房主开局要求全员就绪。
 	Ready bool `json:"ready"`
 }

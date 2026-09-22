@@ -52,6 +52,12 @@ type readyCall struct {
 	ready    bool
 }
 
+type botCall struct {
+	roomID   string
+	playerID string
+	count    int
+}
+
 type fakeRooms struct {
 	mu sync.Mutex
 
@@ -60,6 +66,7 @@ type fakeRooms struct {
 	leaveCalls  []roomCall
 	startCalls  []roomCall
 	readyCalls  []readyCall
+	botCalls    []botCall
 	detailCalls []string
 	stateCalls  []stateCall
 
@@ -97,6 +104,16 @@ func (f *fakeRooms) Ready(roomID, playerID string, ready bool) (*api.Room, *api.
 	return f.room, nil
 }
 
+func (f *fakeRooms) SetBots(roomID, playerID string, count int) (*api.Room, *api.Error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.botCalls = append(f.botCalls, botCall{roomID: roomID, playerID: playerID, count: count})
+	if f.failure != nil {
+		return nil, f.failure
+	}
+	return f.room, nil
+}
+
 // lastReady 返回最近一次准备调用；没有调用过则失败。
 func (f *fakeRooms) lastReady(t *testing.T) readyCall {
 	t.Helper()
@@ -106,6 +123,16 @@ func (f *fakeRooms) lastReady(t *testing.T) readyCall {
 		t.Fatal("Rooms.Ready 未被调用")
 	}
 	return f.readyCalls[len(f.readyCalls)-1]
+}
+
+func (f *fakeRooms) lastBot(t *testing.T) botCall {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.botCalls) == 0 {
+		t.Fatal("Rooms.SetBots 未被调用")
+	}
+	return f.botCalls[len(f.botCalls)-1]
 }
 
 func (f *fakeRooms) Join(roomID, playerID string) (*api.Room, *api.Error) {
@@ -168,7 +195,7 @@ func (f *fakeRooms) State(roomID, playerID string, sinceSeq *int64) (*api.RoomSt
 func (f *fakeRooms) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.createCalls) + len(f.joinCalls) + len(f.leaveCalls) +
+	return len(f.createCalls) + len(f.joinCalls) + len(f.leaveCalls) + len(f.botCalls) +
 		len(f.startCalls) + len(f.detailCalls) + len(f.stateCalls)
 }
 
@@ -507,6 +534,7 @@ func TestProtectedRoutesRejectBadToken(t *testing.T) {
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/join", ""},
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/leave", ""},
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/ready", `{"ready":true}`},
+		{http.MethodPut, "/api/v1/rooms/r-1a2b/bots", `{"count":2}`},
 		{http.MethodPost, "/api/v1/rooms/r-1a2b/start", ""},
 		{http.MethodGet, "/api/v1/rooms/r-1a2b/state", ""},
 	}
@@ -1089,4 +1117,22 @@ func TestReadyRoom(t *testing.T) {
 		res.requireStatus(t, http.StatusUnauthorized)
 		res.requireError(t, api.CodeUnauthorized)
 	})
+}
+
+// TestSetRoomBots 覆盖房主调整测试 Bot 数量的 HTTP 契约。
+func TestSetRoomBots(t *testing.T) {
+	env := newTestEnv(t, config.Config{})
+
+	res := env.do(http.MethodPut, "/api/v1/rooms/r-1a2b/bots",
+		reqOpts{token: env.player.Token, body: `{"count":2}`})
+	res.requireStatus(t, http.StatusOK)
+	call := env.rooms.lastBot(t)
+	if call.roomID != "r-1a2b" || call.playerID != env.player.PlayerID || call.count != 2 {
+		t.Fatalf("调用参数 = %+v，期望 room_id=r-1a2b / player_id=%s / count=2", call, env.player.PlayerID)
+	}
+
+	missing := env.do(http.MethodPut, "/api/v1/rooms/r-1a2b/bots",
+		reqOpts{token: env.player.Token, body: `{}`})
+	missing.requireStatus(t, http.StatusBadRequest)
+	missing.requireError(t, api.CodeBadMessage)
 }

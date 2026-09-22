@@ -55,6 +55,8 @@ type Rooms interface {
 	Leave(roomID, playerID string) (*api.Room, *api.Error)
 	// Ready 设置玩家的准备标记（仅准备阶段）。
 	Ready(roomID, playerID string, ready bool) (*api.Room, *api.Error)
+	// SetBots 调整测试 Bot 数量，仅房主可用。
+	SetBots(roomID, playerID string, count int) (*api.Room, *api.Error)
 	// Start 开始对局，仅有房主可调用（README §5）；要求全员已准备。
 	Start(roomID, playerID string) (*api.Room, *api.Error)
 	// Snapshot 返回房间快照。
@@ -140,6 +142,7 @@ func New(deps Deps) http.Handler {
 	route(http.MethodPost, "/api/v1/rooms/{room_id}/leave", h.protect(h.leaveRoom))
 	route(http.MethodPost, "/api/v1/rooms/{room_id}/ready", h.protect(h.readyRoom))
 	route(http.MethodPost, "/api/v1/rooms/{room_id}/start", h.protect(h.startRoom))
+	route(http.MethodPut, "/api/v1/rooms/{room_id}/bots", h.protect(h.setRoomBots))
 	route(http.MethodGet, "/api/v1/rooms/{room_id}/state", h.protect(h.roomState))
 
 	ws := deps.WS
@@ -475,6 +478,28 @@ func (h *handler) readyRoom(w http.ResponseWriter, r *http.Request, sess session
 		return
 	}
 	updated, apiErr := h.rooms.Ready(r.PathValue("room_id"), sess.PlayerID, *payload.Ready)
+	if apiErr != nil {
+		h.writeError(w, apiErr)
+		return
+	}
+	h.writeData(w, updated)
+}
+
+// setRoomBots 处理 PUT /api/v1/rooms/{room_id}/bots；count 表示房间里的 Bot 总数。
+func (h *handler) setRoomBots(w http.ResponseWriter, r *http.Request, sess session.Session) {
+	var payload struct {
+		Count *int `json:"count"`
+	}
+	present, badErr := h.decodeJSON(w, r, &payload)
+	if badErr != nil {
+		h.writeError(w, badErr)
+		return
+	}
+	if !present || payload.Count == nil {
+		h.writeError(w, api.NewError(api.CodeBadMessage, "缺少 count 字段"))
+		return
+	}
+	updated, apiErr := h.rooms.SetBots(r.PathValue("room_id"), sess.PlayerID, *payload.Count)
 	if apiErr != nil {
 		h.writeError(w, apiErr)
 		return

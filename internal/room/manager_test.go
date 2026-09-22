@@ -825,3 +825,148 @@ func TestHumanActionResetsTimeoutStrikes(t *testing.T) {
 		t.Fatalf("清零后 p1 再挂机一轮不该认输：%+v", result)
 	}
 }
+
+// TestSetBotsManagesReadyOnlineRoster 覆盖房主权限、容量与 Bot 的大厅投影。
+func TestSetBotsManagesReadyOnlineRoster(t *testing.T) {
+	sessions := session.NewStore()
+	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
+	counter := 0
+	manager := New(Options{
+		Sessions: sessions,
+		Core:     engine,
+		Logger:   zap.NewNop(),
+		NewID: func(prefix string) string {
+			counter++
+			return prefix + "-bot-test-" + strconv.Itoa(counter)
+		},
+		BotActionDelay: -1,
+	})
+	host, err := sessions.Create("房主")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, err := sessions.Create("客人")
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, apiErr := manager.Create(host.PlayerID, "Bot 测试房", 4, true, nil, nil)
+	if apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	if _, apiErr = manager.Join(created.RoomID, guest.PlayerID); apiErr != nil {
+		t.Fatal(apiErr)
+	}
+
+	if _, denied := manager.SetBots(created.RoomID, guest.PlayerID, 1); denied == nil || denied.Code != api.CodeNotHost {
+		t.Fatalf("非房主调整 Bot = %v, want NOT_HOST", denied)
+	}
+	withBots, apiErr := manager.SetBots(created.RoomID, host.PlayerID, 2)
+	if apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	if len(withBots.Players) != 4 {
+		t.Fatalf("玩家数 = %d, want 4", len(withBots.Players))
+	}
+	for index, player := range withBots.Players[2:] {
+		if !player.Bot || !player.Online || !player.Ready {
+			t.Errorf("Bot %d 投影 = %+v, want bot/online/ready", index+1, player)
+		}
+	}
+
+	withoutBots, apiErr := manager.SetBots(created.RoomID, host.PlayerID, 0)
+	if apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	if len(withoutBots.Players) != 2 || withoutBots.Players[0].Seat != 0 || withoutBots.Players[1].Seat != 1 {
+		t.Fatalf("移除 Bot 后席位 = %+v", withoutBots.Players)
+	}
+	if _, tooMany := manager.SetBots(created.RoomID, host.PlayerID, 3); tooMany == nil || tooMany.Code != api.CodeBadMessage {
+		t.Fatalf("超容量调整 = %v, want BAD_MESSAGE", tooMany)
+	}
+}
+
+// TestBotsAutomaticallyReturnTurnToHuman 使用真实 Core 验证 Bot 会处理落位、移动、询问与攻击，
+// 连续走完自己的回合后把行动权交还给真人。
+func TestBotsAutomaticallyReturnTurnToHuman(t *testing.T) {
+	sessions := session.NewStore()
+	host, err := sessions.Create("单人测试者")
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
+	manager := New(Options{
+		Sessions:       sessions,
+		Core:           engine,
+		Logger:         zap.NewNop(),
+		BotActionDelay: -1,
+	})
+	manager.SetSink(&captureSink{})
+	seed := int64(55)
+	created, apiErr := manager.Create(host.PlayerID, "自动 Bot 房", 3, true, json.RawMessage(`{"mode":"basic"}`), &seed)
+	if apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	if _, apiErr = manager.SetBots(created.RoomID, host.PlayerID, 2); apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	if _, apiErr = manager.Ready(created.RoomID, host.PlayerID, true); apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	sessions.SetOnline(host.PlayerID, true)
+	if _, apiErr = manager.Start(created.RoomID, host.PlayerID); apiErr != nil {
+		t.Fatal(apiErr)
+	}
+
+	type visibleState struct {
+		Round int `json:"round"`
+	}
+	read := func() (*api.RoomState, int) {
+		view, stateErr := manager.State(created.RoomID, host.PlayerID, nil)
+		if stateErr != nil {
+			t.Fatal(stateErr)
+		}
+		var state visibleState
+		if err := json.Unmarshal(view.State, &state); err != nil {
+			t.Fatal(err)
+		}
+		return view, state.Round
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	initialRound := 0
+	for time.Now().Before(deadline) {
+		view, round := read()
+		if view.Room.TurnPlayer == host.PlayerID {
+			initialRound = round
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if initialRound == 0 {
+		t.Fatal("Bot 没有把开局行动权交给真人")
+	}
+
+	for step := 0; step < 96 && time.Now().Before(deadline); step++ {
+		view, round := read()
+		if round > initialRound && view.Room.TurnPlayer == host.PlayerID {
+			return
+		}
+		if view.Room.TurnPlayer != host.PlayerID {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		var actions []json.RawMessage
+		if err := json.Unmarshal(view.LegalActions, &actions); err != nil {
+			t.Fatal(err)
+		}
+		if len(actions) == 0 {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		if apiErr := manager.Action(context.Background(), created.RoomID, host.PlayerID, "human-step", actions[0]); apiErr != nil {
+			t.Fatal(apiErr)
+		}
+	}
+	view, round := read()
+	t.Fatalf("Bot 未完成轮转：round=%d turn=%s phase=%s", round, view.Room.TurnPlayer, view.Room.Phase)
+}

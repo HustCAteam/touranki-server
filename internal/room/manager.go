@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -58,6 +59,8 @@ type Options struct {
 	TimeoutStrikes int
 	// DisconnectGrace 是行动者掉线后的宽限时间；<=0 时取默认值 120 秒。
 	DisconnectGrace time.Duration
+	// BotActionDelay 是测试 Bot 每步之间的展示间隔；为 0 时取默认值，负值表示立即行动。
+	BotActionDelay time.Duration
 }
 
 // 回合计时的默认值（README §11 的实现选择）。
@@ -65,6 +68,7 @@ const (
 	defaultTurnTimeout     = 60 * time.Second
 	defaultTimeoutStrikes  = 3
 	defaultDisconnectGrace = 120 * time.Second
+	defaultBotActionDelay  = 350 * time.Millisecond
 )
 
 // Manager 管理全部房间、成员席位与 Core 调用。
@@ -92,6 +96,7 @@ type Manager struct {
 	turnTimeout     time.Duration
 	timeoutStrikes  int
 	disconnectGrace time.Duration
+	botActionDelay  time.Duration
 }
 
 // room 是一个房间的完整状态。
@@ -135,6 +140,7 @@ type member struct {
 	seat     int
 	// ready 是准备标记：准备阶段由玩家自己设置，房主开局要求全员就绪。
 	ready bool
+	bot   bool
 	// timeouts 是连续超时次数；同一个自己的回合内最多记 1 次（一个回合有多个步骤），
 	// 玩家自己成功行动后清零（OPEN-10：连续超时判认输）。
 	timeouts int
@@ -174,6 +180,13 @@ func New(opts Options) *Manager {
 	if grace <= 0 {
 		grace = defaultDisconnectGrace
 	}
+	botDelay := opts.BotActionDelay
+	if botDelay == 0 {
+		botDelay = defaultBotActionDelay
+	}
+	if botDelay < 0 {
+		botDelay = 0
+	}
 	return &Manager{
 		rooms:    make(map[string]*room),
 		byPlayer: make(map[string]string),
@@ -186,6 +199,7 @@ func New(opts Options) *Manager {
 		turnTimeout:     turnTimeout,
 		timeoutStrikes:  strikes,
 		disconnectGrace: grace,
+		botActionDelay:  botDelay,
 	}
 }
 
@@ -290,11 +304,70 @@ func (m *Manager) Join(roomID, playerID string) (*api.Room, *api.Error) {
 	return snapshot, nil
 }
 
+// SetBots 把房间里的测试 Bot 数量调整为 count。只有房主能在开局前调用；
+// Bot 自动准备、视为在线，并由 Server 按 Core 给出的合法状态代为行动。
+func (m *Manager) SetBots(roomID, playerID string, count int) (*api.Room, *api.Error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	created, ok := m.rooms[roomID]
+	if !ok {
+		return nil, errRoomNotFound()
+	}
+
+	created.mu.Lock()
+	defer created.mu.Unlock()
+	if created.host != playerID {
+		return nil, api.NewError(api.CodeNotHost, "只有房主可以调整测试 Bot")
+	}
+	if created.phase != api.PhaseWaiting {
+		return nil, api.NewError(api.CodeRoomStarted, "对局已经开始")
+	}
+
+	humans := 0
+	for _, existing := range created.members {
+		if !existing.bot {
+			humans++
+		}
+	}
+	maxBots := created.maxPlayers - humans
+	if count < 0 || count > maxBots {
+		return nil, api.NewError(api.CodeBadMessage, fmt.Sprintf("测试 Bot 数量必须在 0..%d 之间", maxBots))
+	}
+
+	next := make([]member, 0, humans+count)
+	keptBots := 0
+	for _, existing := range created.members {
+		if existing.bot {
+			if keptBots >= count {
+				continue
+			}
+			keptBots++
+		}
+		existing.seat = len(next)
+		next = append(next, existing)
+	}
+	for keptBots < count {
+		keptBots++
+		next = append(next, member{
+			playerID: m.newID("bot"),
+			name:     fmt.Sprintf("测试 Bot %d", keptBots),
+			seat:     len(next),
+			ready:    true,
+			bot:      true,
+		})
+	}
+	created.members = next
+	m.pushRoom(created)
+	snapshot := m.snapshot(created)
+	m.logger.Info("room bots changed", zap.String("room_id", roomID), zap.Int("bots", count))
+	return snapshot, nil
+}
+
 // Leave 让玩家离开房间。
 //
 // 注意事项：对局进行中（running / finished）只把该玩家标记为离线并保留席位，
-// 因为中途退出无法回退 Core 的对局状态；未开局时真正移除席位，房主离开则移交给
-// 最小席位的剩余成员，房间无人则删除（README OPEN-10 未定项的实现选择）。
+// 因为中途退出无法回退 Core 的对局状态；未开局时真正移除席位。房主离开时只会
+// 把房主身份移交给真人；若没有真人留下，则连同测试 Bot 一起删除房间。
 func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -321,14 +394,22 @@ func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 		remaining = append(remaining, existing)
 	}
 	created.members = remaining
-	if created.host == playerID && len(remaining) > 0 {
-		created.host = remaining[0].playerID
+	nextHost := ""
+	for _, existing := range remaining {
+		if !existing.bot {
+			nextHost = existing.playerID
+			break
+		}
 	}
 	delete(m.byPlayer, playerID)
-	removed := len(remaining) == 0
+	removed := nextHost == ""
 	if removed {
+		created.members = nil
 		delete(m.rooms, roomID)
 	} else {
+		if created.host == playerID {
+			created.host = nextHost
+		}
 		m.pushRoom(created)
 	}
 	snapshot := m.snapshot(created)
@@ -417,6 +498,7 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 	snapshot := m.snapshot(created)
 
 	m.logger.Info("room started", zap.String("room_id", roomID), zap.String("game_id", gameID), zap.Int("players", len(created.members)))
+	go m.driveBots(roomID)
 	return snapshot, nil
 }
 
@@ -442,8 +524,8 @@ func (m *Manager) Action(ctx context.Context, roomID, playerID, requestID string
 // applyAction 是 Action 的内部实现。
 //
 // 参数：
-//   - autoPlayed bool：true 表示这是超时后的代打 —— 代打不计入「成功行动」，
-//     因此不会清零该玩家的连续超时计数。
+//   - autoPlayed bool：true 表示 Server 代打（测试 Bot 或超时处理）；不会清零真人玩家的
+//     连续超时计数，也不会重复启动 Bot 驱动器。
 //
 // 返回值：
 //   - applied bool：Core **接受并应用**了这次动作（ok:true）。被 Core 拒绝（ok:false）时
@@ -498,6 +580,9 @@ func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID s
 	}
 	m.armDeadline(created, result)
 	m.pushRoom(created) // 刷新回合时限（前端据此渲染倒计时）
+	if !autoPlayed {
+		go m.driveBots(roomID)
+	}
 	return true, nil
 }
 
@@ -665,7 +750,8 @@ func (m *Manager) snapshot(created *room) *api.Room {
 			PlayerID: existing.playerID,
 			Name:     existing.name,
 			Seat:     existing.seat,
-			Online:   m.sessions != nil && m.sessions.IsOnline(existing.playerID),
+			Online:   existing.bot || (m.sessions != nil && m.sessions.IsOnline(existing.playerID)),
+			Bot:      existing.bot,
 			Ready:    existing.ready,
 		})
 	}
@@ -684,9 +770,9 @@ func (m *Manager) snapshot(created *room) *api.Room {
 		TurnPlayer:   created.turnPlayer,
 		Result:       created.result,
 	}
-	// 回合时限只在「进行中、未认输、行动者在线」时给出：掉线期间客户端应显示等待重连。
+	// 回合时限只在「进行中、未认输、行动者在线」时给出：Bot 永远视为在线。
 	if created.phase == api.PhaseRunning && created.result == nil && !created.deadline.IsZero() &&
-		(m.sessions == nil || m.sessions.IsOnline(created.turnPlayer)) {
+		(created.isBot(created.turnPlayer) || m.sessions == nil || m.sessions.IsOnline(created.turnPlayer)) {
 		deadline := created.deadline
 		snapshot.TurnDeadline = &deadline
 	}
@@ -836,6 +922,52 @@ func (m *Manager) runningRooms() []*room {
 	return rooms
 }
 
+// driveBots 连续推进当前的测试 Bot，直到轮到真人、对局结束或没有可接受动作。
+// 每一步仍经 applyAction 与 Core 校验；Server 不复制游戏规则。
+func (m *Manager) driveBots(roomID string) {
+	const actionLimit = 256
+	for range actionLimit {
+		created, apiErr := m.lookup(roomID)
+		if apiErr != nil {
+			return
+		}
+
+		created.mu.Lock()
+		if created.phase != api.PhaseRunning || created.result != nil || !created.isBot(created.turnPlayer) {
+			created.mu.Unlock()
+			return
+		}
+		actor := created.turnPlayer
+		step := created.turnStep
+		actions := created.botActions()
+		created.mu.Unlock()
+		if len(actions) == 0 {
+			m.logger.Warn("bot has no automatic action",
+				zap.String("room_id", roomID), zap.String("player_id", actor), zap.String("step", step))
+			return
+		}
+
+		if m.botActionDelay > 0 {
+			time.Sleep(m.botActionDelay)
+		}
+		played := false
+		for _, action := range actions {
+			applied, actionErr := m.applyAction(context.Background(), roomID, actor, m.newID("c"), action, true)
+			if actionErr != nil || !applied {
+				continue
+			}
+			played = true
+			break
+		}
+		if !played {
+			m.logger.Warn("bot automatic actions rejected",
+				zap.String("room_id", roomID), zap.String("player_id", actor), zap.String("step", step))
+			return
+		}
+	}
+	m.logger.Warn("bot action limit reached", zap.String("room_id", roomID))
+}
+
 // tickRoom 处理单个房间的计时：掉线宽限、回合超时与认输判定。
 func (m *Manager) tickRoom(created *room, now time.Time) {
 	created.mu.Lock()
@@ -845,7 +977,7 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 	}
 	actor := created.turnPlayer
 	step := created.turnStep
-	online := m.sessions == nil || m.sessions.IsOnline(actor)
+	online := created.isBot(actor) || m.sessions == nil || m.sessions.IsOnline(actor)
 
 	if !online {
 		// 掉线宽限：期间不计超时，等重连；宽限用完按认输处理。
@@ -990,6 +1122,18 @@ func (created *room) autoActions() []json.RawMessage {
 	return nil
 }
 
+// botActions 复用超时代打候选，但在攻击阶段优先尝试真实攻击，把 pass 留作回退。
+func (created *room) botActions() []json.RawMessage {
+	actions := created.autoActions()
+	if created.pendingTo == "" && created.turnStep == "attack" && len(actions) > 1 {
+		prioritized := make([]json.RawMessage, 0, len(actions))
+		prioritized = append(prioritized, actions[1:]...)
+		prioritized = append(prioritized, actions[0])
+		return prioritized
+	}
+	return actions
+}
+
 // concede 以「认输」结束房间。
 //
 // 注意事项：这是 Server 侧的结论（原因与认输者记在 Room.Result 上）；Core 的
@@ -1043,6 +1187,12 @@ func (created *room) memberOf(playerID string) (*member, bool) {
 		}
 	}
 	return nil, false
+}
+
+// isBot 判断席位是否由 Server 驱动；调用方必须持有 created.mu。
+func (created *room) isBot(playerID string) bool {
+	current, ok := created.memberOf(playerID)
+	return ok && current.bot
 }
 
 // notReadyMembers 返回尚未准备的成员名；调用方必须持有 created.mu。
