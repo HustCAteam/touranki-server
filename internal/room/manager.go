@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"go.uber.org/zap"
+	tourankicore "touranki-core"
 
 	"touranki-server/internal/api"
 	"touranki-server/internal/session"
@@ -120,20 +121,20 @@ type room struct {
 	endedAt   *time.Time
 
 	// 回合状态（由每次 Core 响应刷新，供计时器与快照使用）。
-	turnPlayer string
-	turnStep   string
-	round      int
-	// legalAttackTargets 是最近一次 Core 状态里「当前回合玩家能打的人」（代打组攻击候选用）。
-	legalAttackTargets []string
-	pendingRaw         json.RawMessage
-	pendingTo          string
-	deadline           time.Time
-	offlineSince       time.Time
+	turnPlayer   string
+	turnStep     string
+	round        int
+	pendingRaw   json.RawMessage
+	pendingTo    string
+	deadline     time.Time
+	offlineSince time.Time
 	// result 是 Server 侧的对局结论（认输）。
 	result *api.RoomResult
+	// lastOutcome 缓存全员私有视图；仅用于终局时公开所有角色卡。
+	lastOutcome outcome
 }
 
-// member 是一个席位。
+// member 是一个当前房间成员；进行中的 Core 席位独立保存在 Core 状态里。
 type member struct {
 	playerID string
 	name     string
@@ -365,9 +366,9 @@ func (m *Manager) SetBots(roomID, playerID string, count int) (*api.Room, *api.E
 
 // Leave 让玩家离开房间。
 //
-// 注意事项：对局进行中（running / finished）只把该玩家标记为离线并保留席位，
-// 因为中途退出无法回退 Core 的对局状态；未开局时真正移除席位。房主离开时只会
-// 把房主身份移交给真人；若没有真人留下，则连同测试 Bot 一起删除房间。
+// 注意事项：对局进行中（running / finished）保留 Core 席位，但解除玩家与房间的
+// 当前成员关系；玩家随后可以创建或加入别的房间。未开局时真正移除席位。房主在
+// 等待阶段离开时只会把房主身份移交给真人；若没有真人留下则删除房间。
 func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -378,11 +379,38 @@ func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 
 	created.mu.Lock()
 	defer created.mu.Unlock()
-	if _, seated := created.seatOf(playerID); !seated {
+	_, seated := created.memberOf(playerID)
+	if !seated {
 		return nil, api.NewError(api.CodeNotInRoom, "你不在该房间内")
 	}
 	if created.phase != api.PhaseWaiting {
-		return m.snapshot(created), nil
+		remaining := make([]member, 0, len(created.members)-1)
+		for _, existing := range created.members {
+			if existing.playerID != playerID {
+				remaining = append(remaining, existing)
+			}
+		}
+		created.members = remaining
+		if created.host == playerID {
+			created.host = ""
+			for _, existing := range remaining {
+				if !existing.bot {
+					created.host = existing.playerID
+					break
+				}
+			}
+		}
+		if mapped, exists := m.byPlayer[playerID]; exists && mapped == roomID {
+			delete(m.byPlayer, playerID)
+		}
+		m.pushRoom(created)
+		snapshot := m.snapshot(created)
+		m.logger.Info("room member left",
+			zap.String("room_id", roomID),
+			zap.String("player_id", playerID),
+			zap.String("phase", created.phase),
+		)
+		return snapshot, nil
 	}
 
 	remaining := make([]member, 0, len(created.members))
@@ -613,7 +641,13 @@ func (m *Manager) State(roomID, playerID string, sinceSeq *int64) (*api.RoomStat
 		return &api.RoomState{Room: snapshot, LegalActions: legalActionsEmpty}, nil
 	}
 
-	action, err := json.Marshal(map[string]any{"type": "state", "viewer": playerID, "since_seq": sinceSeq})
+	// 终局查询需要全员的私有角色卡（认输时 Core 本身仍处于 running）；
+	// 普通查询仍只让 Core 返回请求者的视图，不能提前公开其他人的身份。
+	viewer := playerID
+	if created.phase == api.PhaseFinished {
+		viewer = ""
+	}
+	action, err := json.Marshal(map[string]any{"type": "state", "viewer": viewer, "since_seq": sinceSeq})
 	if err != nil {
 		return nil, api.NewError(api.CodeInternal, "无法构造状态查询")
 	}
@@ -630,20 +664,29 @@ func (m *Manager) State(roomID, playerID string, sinceSeq *int64) (*api.RoomStat
 		return nil, result.err
 	}
 
-	// 合法动作与询问归属都按**收件人**算（README 5.4）：pending 归属者能回应，其他人只能等待。
+	// 房间因 Core 胜负或 Server 认输进入终局后，所有角色卡都成为公开信息。
+	publicState := result.state
+	legalActions := legalActionsEmpty
+	waitingFor := ""
+	if created.phase == api.PhaseFinished {
+		publicState = revealAllRoles(publicState, result.views)
+	} else {
+		legalActions = m.legalActionsFor(created.gameID, playerID)
+		waitingFor = result.pendingTo
+	}
 	view := &api.RoomState{
 		Room:         snapshot,
 		Seq:          result.seq,
-		State:        result.state,
+		State:        publicState,
 		Private:      result.views[playerID].Private,
-		LegalActions: m.legalActionsFor(created.gameID, playerID),
-		WaitingFor:   result.pendingTo,
+		LegalActions: legalActions,
+		WaitingFor:   waitingFor,
 	}
-	if result.pendingTo == playerID {
+	if created.phase == api.PhaseRunning && result.pendingTo == playerID {
 		view.Pending = result.pending
 	}
 	if sinceSeq != nil {
-		view.Events = eventsFor(result, playerID)
+		view.Events = eventsFor(result, playerID, 0)
 	}
 	return view, nil
 }
@@ -770,9 +813,11 @@ func (m *Manager) snapshot(created *room) *api.Room {
 		TurnPlayer:   created.turnPlayer,
 		Result:       created.result,
 	}
-	// 回合时限只在「进行中、未认输、行动者在线」时给出：Bot 永远视为在线。
-	if created.phase == api.PhaseRunning && created.result == nil && !created.deadline.IsZero() &&
-		(created.isBot(created.turnPlayer) || m.sessions == nil || m.sessions.IsOnline(created.turnPlayer)) {
+	// 回合时限只在「进行中、未认输、行动者仍在本房间且在线」时给出。
+	turnMember, turnSeated := created.memberOf(created.turnPlayer)
+	turnOnline := turnSeated &&
+		(turnMember.bot || m.sessions == nil || m.sessions.IsOnline(created.turnPlayer))
+	if created.phase == api.PhaseRunning && created.result == nil && !created.deadline.IsZero() && turnOnline {
 		deadline := created.deadline
 		snapshot.TurnDeadline = &deadline
 	}
@@ -798,13 +843,26 @@ func (m *Manager) pushRoom(created *room) {
 // 注意事项：调用方必须持有 created.mu。state 消息另带两项按收件人算的信息（README 6.3）：
 // legal_actions（该收件人此刻能提交的全部 action）与 waiting_for（当前询问的归属玩家）。
 func (m *Manager) pushOutcome(created *room, result outcome) {
+	terminal := result.finished || created.phase == api.PhaseFinished
+	if terminal {
+		result.state = revealAllRoles(result.state, result.views)
+		result.pending = nil
+		result.pendingTo = ""
+	}
+	if result.ok {
+		created.lastOutcome = result
+	}
 	for _, existing := range created.members {
 		messages := messagesFor(result, existing.playerID)
 		for index := range messages {
 			if messages[index].Type != api.MsgState {
 				continue
 			}
-			messages[index].LegalActions = m.legalActionsFor(created.gameID, existing.playerID)
+			if terminal {
+				messages[index].LegalActions = legalActionsEmpty
+			} else {
+				messages[index].LegalActions = m.legalActionsFor(created.gameID, existing.playerID)
+			}
 			messages[index].WaitingFor = result.pendingTo
 		}
 		for _, message := range messages {
@@ -939,8 +997,16 @@ func (m *Manager) driveBots(roomID string) {
 		}
 		actor := created.turnPlayer
 		step := created.turnStep
-		actions := created.botActions()
+		gameID := created.gameID
 		created.mu.Unlock()
+
+		legal, err := m.bridge.legal(gameID, actor)
+		if err != nil {
+			m.logger.Warn("bot legal actions unavailable",
+				zap.String("room_id", roomID), zap.String("player_id", actor), zap.Error(err))
+			return
+		}
+		actions := automaticActions(legal, true)
 		if len(actions) == 0 {
 			m.logger.Warn("bot has no automatic action",
 				zap.String("room_id", roomID), zap.String("player_id", actor), zap.String("step", step))
@@ -977,7 +1043,9 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 	}
 	actor := created.turnPlayer
 	step := created.turnStep
-	online := created.isBot(actor) || m.sessions == nil || m.sessions.IsOnline(actor)
+	current, seated := created.memberOf(actor)
+	online := seated &&
+		(current.bot || m.sessions == nil || m.sessions.IsOnline(actor))
 
 	if !online {
 		// 掉线宽限：期间不计超时，等重连；宽限用完按认输处理。
@@ -1003,10 +1071,15 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 		return
 	}
 
-	// 依次尝试候选动作，取第一个被 Core 接受的：攻击步骤里「必须攻击」的玩家不能 pass，
-	// 但可以打合法目标 —— 代打要替他打完，而不是因为自己不会打就记他一次超时。
-	actions := created.autoActions()
+	// Core 的 legal_actions 是唯一规则来源；Server 只决定保守的代打优先级。
+	gameID := created.gameID
 	created.mu.Unlock()
+	legal, legalErr := m.bridge.legal(gameID, actor)
+	actions := automaticActions(legal, false)
+	if legalErr != nil {
+		m.logger.Warn("auto play legal actions unavailable",
+			zap.String("room_id", created.id), zap.String("player_id", actor), zap.Error(legalErr))
+	}
 
 	played := false
 	for _, action := range actions {
@@ -1037,7 +1110,7 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 		zap.String("room_id", created.id), zap.String("player_id", actor), zap.String("step", step))
 
 	created.mu.Lock()
-	current, seated := created.memberOf(actor)
+	current, seated = created.memberOf(actor)
 	if !seated || created.result != nil || created.phase != api.PhaseRunning {
 		created.mu.Unlock()
 		return
@@ -1055,83 +1128,97 @@ func (m *Manager) tickRoom(created *room, now time.Time) {
 	}
 }
 
-// autoActions 返回替行动者走一步的候选动作，按优先级排列；调用方依次尝试，取第一个被接受的。
-//
-// 规则：有 pending 时回应（yes_no 取最后一个选项＝不使用，其余取第一个选项）；否则移动步骤掷骰、
-// 场所步骤放弃；攻击步骤先尝试放弃，
-// 再逐个尝试攻击存活的其他玩家 —— 「只要有可能就必须攻击」的玩家（火の鳥 / 公开后的琪露诺）
-// 不能放弃，此时必须能替他打出一个合法攻击。
-//
-// 注意事项：调用方必须持有 created.mu；返回空列表表示当前步骤没有可代打的动作。
-func (created *room) autoActions() []json.RawMessage {
-	if created.pendingTo != "" && len(created.pendingRaw) > 0 {
-		var prompt struct {
-			PromptID string `json:"prompt_id"`
-			Kind     string `json:"kind"`
-			Options  []struct {
-				Value json.RawMessage `json:"value"`
-			} `json:"options"`
-		}
-		if err := json.Unmarshal(created.pendingRaw, &prompt); err != nil || prompt.PromptID == "" || len(prompt.Options) == 0 {
-			return nil
-		}
-		// 取值策略：yes_no 询问取**最后一个**选项 —— 能力窗的「不使用」。替挂机玩家代打时
-		// 不该花掉他的一次性能力（有些能力还会打到他自己，例如核反应失控）；其余询问取第一个
-		// 选项（选择类询问的选项本身没有「放弃」语义，取哪个都合法）。
-		index := 0
-		if prompt.Kind == "yes_no" {
-			index = len(prompt.Options) - 1
-		}
-		payload, err := json.Marshal(map[string]any{
-			"type":      "respond",
-			"prompt_id": prompt.PromptID,
-			"value":     prompt.Options[index].Value,
-		})
-		if err != nil {
-			return nil
-		}
-		return []json.RawMessage{payload}
+// automaticActions 将 Core 枚举的合法动作按代打策略排序，不自行推导目标、能力或装备规则。
+func automaticActions(legal []tourankicore.LegalAction, bot bool) []json.RawMessage {
+	if len(legal) == 0 {
+		return nil
 	}
-	switch created.turnStep {
-	case "move":
-		return []json.RawMessage{json.RawMessage(`{"type":"move","mode":"dice"}`)}
-	case "area":
-		return []json.RawMessage{json.RawMessage(`{"type":"pass"}`)}
-	case "attack":
-		candidates := []json.RawMessage{json.RawMessage(`{"type":"pass"}`)}
-		// 单目标候选：普通攻击（恰好一个目标）。
-		for _, target := range created.legalAttackTargets {
-			payload, err := json.Marshal(map[string]any{"type": "attack", "targets": []string{target}})
-			if err != nil {
-				continue
-			}
-			candidates = append(candidates, payload)
-		}
-		// 全体候选：持有「歌仙与动物」时必须**正好**命中射程内全体，单目标会被 Core 拒绝。
-		if len(created.legalAttackTargets) > 1 {
-			payload, err := json.Marshal(map[string]any{
-				"type":    "attack",
-				"targets": append([]string(nil), created.legalAttackTargets...),
-			})
-			if err == nil {
-				candidates = append(candidates, payload)
-			}
-		}
-		return candidates
-	}
-	return nil
-}
 
-// botActions 复用超时代打候选，但在攻击阶段优先尝试真实攻击，把 pass 留作回退。
-func (created *room) botActions() []json.RawMessage {
-	actions := created.autoActions()
-	if created.pendingTo == "" && created.turnStep == "attack" && len(actions) > 1 {
-		prioritized := make([]json.RawMessage, 0, len(actions))
-		prioritized = append(prioritized, actions[1:]...)
-		prioritized = append(prioritized, actions[0])
-		return prioritized
+	prompt := false
+	for _, action := range legal {
+		if action.PromptID != "" {
+			prompt = true
+			break
+		}
+	}
+
+	const priorities = 8
+	buckets := make([][]json.RawMessage, priorities)
+	for _, action := range legal {
+		if prompt && action.PromptID == "" {
+			continue
+		}
+		encoded, err := json.Marshal(action)
+		if err != nil {
+			continue
+		}
+		priority := automaticActionPriority(action, prompt, bot)
+		buckets[priority] = append(buckets[priority], encoded)
+	}
+
+	actions := make([]json.RawMessage, 0, len(legal))
+	for _, bucket := range buckets {
+		actions = append(actions, bucket...)
 	}
 	return actions
+}
+
+func automaticActionPriority(action tourankicore.LegalAction, prompt, bot bool) int {
+	if prompt {
+		if action.Type == "pass" {
+			return 0
+		}
+		if action.Type == "respond" {
+			var value bool
+			if err := json.Unmarshal(action.Value, &value); err == nil && !value {
+				return 1
+			}
+			return 2
+		}
+		return 7
+	}
+
+	if bot {
+		switch action.Type {
+		case "attack":
+			return 0
+		case "move":
+			if action.Mode == "dice" {
+				return 1
+			}
+			return 2
+		case "pass":
+			return 3
+		case "area":
+			return 4
+		case "reveal":
+			return 5
+		case "ability":
+			return 6
+		default:
+			return 7
+		}
+	}
+
+	switch action.Type {
+	case "pass":
+		return 0
+	case "move":
+		if action.Mode == "dice" {
+			return 1
+		}
+		return 2
+	case "area":
+		return 3
+	case "attack":
+		return 4
+	case "reveal":
+		return 5
+	case "ability":
+		return 6
+	default:
+		return 7
+	}
 }
 
 // concede 以「认输」结束房间。
@@ -1152,6 +1239,12 @@ func (m *Manager) concede(created *room, playerID, cause string) {
 	created.offlineSince = time.Time{}
 	created.result = &api.RoomResult{Reason: "conceded", Cause: cause, Conceder: playerID, At: endedAt}
 	m.pushRoom(created)
+	if created.lastOutcome.ok {
+		final := created.lastOutcome
+		final.finished = true
+		final.events = nil
+		m.pushOutcome(created, final)
+	}
 	m.logger.Info("room conceded",
 		zap.String("room_id", created.id), zap.String("player_id", playerID), zap.String("cause", cause))
 }
@@ -1168,7 +1261,6 @@ func (m *Manager) armDeadline(created *room, result outcome) {
 	created.turnPlayer = actor
 	created.turnStep = result.turnStep
 	created.round = result.round
-	created.legalAttackTargets = append(created.legalAttackTargets[:0], result.legalAttackTargets...)
 	created.pendingRaw = result.pending
 	created.pendingTo = result.pendingTo
 	if created.phase != api.PhaseRunning || result.finished || actor == "" || m.turnTimeout <= 0 {

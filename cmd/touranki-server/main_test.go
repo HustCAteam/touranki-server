@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -304,21 +305,14 @@ func TestFullGameOverRealSockets(t *testing.T) {
 		t.Fatalf("start did not switch the room to running: %+v", started.Data)
 	}
 
-	// 每人只应看到自己的角色卡；同时记下 Core 指定的当前行动者（避免依赖 map 顺序）。
+	// 每人只应看到自己的角色卡。Core 可能在正式回合前要求一个或多个玩家选择起始场所，
+	// 因此保存每名收件人的最新状态，并只提交 Core 枚举的合法动作来推进开局。
 	dealt := map[string]string{}
-	turnOwner := ""
+	latest := map[string]api.ServerMessage{}
 	for id, client := range clients {
 		state, card := readUntilRoleCard(t, client)
 		dealt[id] = card
-		var public struct {
-			Turn struct {
-				Player string `json:"player"`
-			} `json:"turn"`
-		}
-		if err := json.Unmarshal(state.State, &public); err != nil {
-			t.Fatalf("decode public state: %v", err)
-		}
-		turnOwner = public.Turn.Player
+		latest[id] = state
 	}
 	if len(dealt) != 3 {
 		t.Fatalf("expected 3 role cards, got %+v", dealt)
@@ -329,9 +323,6 @@ func TestFullGameOverRealSockets(t *testing.T) {
 			t.Fatalf("role %s dealt to both %s and %s", card, id, other)
 		}
 		seen[card] = id
-	}
-	if _, ok := dealt[turnOwner]; !ok {
-		t.Fatalf("core named %q as the first player, but it is not in the roster", turnOwner)
 	}
 	for id, client := range clients {
 		text := rawMessages(client.drain())
@@ -345,7 +336,80 @@ func TestFullGameOverRealSockets(t *testing.T) {
 		}
 	}
 
-	// 当前行动者掷骰：应收到 response（先）→ state（后）。
+	type actionView struct {
+		Type  string          `json:"type"`
+		Mode  string          `json:"mode"`
+		Value json.RawMessage `json:"value"`
+	}
+	turnOwner := ""
+	for guard := 0; guard < 16; guard++ {
+		readyToMove := false
+		var selected json.RawMessage
+		selectedBy := ""
+		bestPriority := 3
+		for id, current := range latest {
+			var public struct {
+				Turn struct {
+					Player string `json:"player"`
+				} `json:"turn"`
+			}
+			if err := json.Unmarshal(current.State, &public); err != nil {
+				t.Fatalf("decode public state: %v", err)
+			}
+			if public.Turn.Player != "" {
+				turnOwner = public.Turn.Player
+			}
+
+			var legal []json.RawMessage
+			if len(current.LegalActions) > 0 && string(current.LegalActions) != "null" {
+				if err := json.Unmarshal(current.LegalActions, &legal); err != nil {
+					t.Fatalf("decode legal_actions for %s: %v", id, err)
+				}
+			}
+			for _, raw := range legal {
+				var action actionView
+				if err := json.Unmarshal(raw, &action); err != nil {
+					t.Fatalf("decode legal action %s: %v", raw, err)
+				}
+				if action.Type == "move" && action.Mode == "dice" {
+					readyToMove = true
+					continue
+				}
+				priority := 2
+				if action.Type == "pass" {
+					priority = 0
+				} else if action.Type == "respond" && string(action.Value) == "false" {
+					priority = 1
+				}
+				if priority < bestPriority {
+					selected, selectedBy, bestPriority = raw, id, priority
+				}
+			}
+		}
+		if readyToMove {
+			break
+		}
+		if selectedBy == "" {
+			t.Fatalf("opening did not expose a legal action: %+v", latest)
+		}
+
+		requestID := fmt.Sprintf("opening-%d", guard)
+		clients[selectedBy].send(map[string]any{
+			"type": api.MsgAction, "request_id": requestID, "action": selected,
+		})
+		response := clients[selectedBy].expect(api.MsgResponse)
+		if response.RequestID != requestID || response.OK == nil || !*response.OK {
+			t.Fatalf("opening action failed: %+v", response)
+		}
+		for id, client := range clients {
+			latest[id] = client.expect(api.MsgState)
+		}
+	}
+	if _, ok := dealt[turnOwner]; !ok {
+		t.Fatalf("core named %q as the first player, but it is not in the roster", turnOwner)
+	}
+
+	// 当前行动者提交 Core 已枚举的掷骰移动：应收到 response（先）→ state（后）。
 	actor := clients[turnOwner]
 	actor.send(map[string]any{"type": api.MsgAction, "request_id": "c-1", "action": map[string]any{"type": "move", "mode": "dice"}})
 	response := actor.expect(api.MsgResponse)

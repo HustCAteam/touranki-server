@@ -425,6 +425,141 @@ func TestLifecycleGuards(t *testing.T) {
 	}
 }
 
+func TestLeaveRunningRoomDetachesMembershipAndAllowsCreate(t *testing.T) {
+	f := newFixture(t, 3, `{"mode":"basic"}`)
+	if _, apiErr := f.manager.Start(f.roomID, f.players[0].PlayerID); apiErr != nil {
+		t.Fatalf("start: %v", apiErr)
+	}
+	leaver := f.players[1].PlayerID
+
+	oldRoom, apiErr := f.manager.Leave(f.roomID, leaver)
+	if apiErr != nil {
+		t.Fatalf("leave running room: %v", apiErr)
+	}
+	if _, inRoom := f.manager.RoomOf(leaver); inRoom {
+		t.Fatal("player who left a running room is still mapped to it")
+	}
+	for _, player := range oldRoom.Players {
+		if player.PlayerID == leaver {
+			t.Errorf("room snapshot retained the departed member: %+v", player)
+		}
+	}
+	if _, apiErr := f.manager.State(f.roomID, leaver, nil); apiErr == nil || apiErr.Code != api.CodeForbidden {
+		t.Errorf("departed player can still query old room: %v", apiErr)
+	}
+	mark := f.sink.window()
+	f.manager.PresenceChanged(leaver) // 旧连接在离席后上线/下线，不得重新订阅旧房间。
+	f.manager.PresenceChanged(f.players[0].PlayerID)
+	if messages := f.sink.forPlayer(mark, leaver); len(messages) != 0 {
+		t.Errorf("departed player received old-room updates: %+v", messages)
+	}
+
+	created, apiErr := f.manager.Create(leaver, "离席后的新房", 3, true, json.RawMessage(`{"mode":"basic"}`), nil)
+	if apiErr != nil {
+		t.Fatalf("create after leaving running room: %v", apiErr)
+	}
+	if created.RoomID == f.roomID {
+		t.Fatalf("new room reused old id %q", created.RoomID)
+	}
+	if roomID, ok := f.manager.RoomOf(leaver); !ok || roomID != created.RoomID {
+		t.Errorf("RoomOf = %q, %v; want new room %q", roomID, ok, created.RoomID)
+	}
+	if _, apiErr := f.manager.Leave(created.RoomID, leaver); apiErr != nil {
+		t.Fatalf("leave new waiting room: %v", apiErr)
+	}
+	host, err := f.sessions.Create("另一房主")
+	if err != nil {
+		t.Fatalf("create other host session: %v", err)
+	}
+	other, apiErr := f.manager.Create(host.PlayerID, "第三间房", 3, true, nil, nil)
+	if apiErr != nil {
+		t.Fatalf("create other room: %v", apiErr)
+	}
+	if _, apiErr := f.manager.Join(other.RoomID, leaver); apiErr != nil {
+		t.Fatalf("join after leave: %v", apiErr)
+	}
+	if roomID, ok := f.manager.RoomOf(leaver); !ok || roomID != other.RoomID {
+		t.Errorf("reconnection room = %q, %v; want %q", roomID, ok, other.RoomID)
+	}
+	if _, apiErr := f.manager.State(f.roomID, leaver, nil); apiErr == nil || apiErr.Code != api.CodeForbidden {
+		t.Errorf("old room accessible after joining another: %v", apiErr)
+	}
+}
+
+func TestConcessionPublishesFullRosterAndTerminalStateSurvivesReconnect(t *testing.T) {
+	f := newFixture(t, 3, `{"mode":"basic"}`)
+	startMark := f.sink.window()
+	if _, apiErr := f.manager.Start(f.roomID, f.players[0].PlayerID); apiErr != nil {
+		t.Fatalf("start: %v", apiErr)
+	}
+	dealt := f.roleCards(t, startMark)
+	if len(dealt) != len(f.players) {
+		t.Fatalf("missing dealt roles: %v", dealt)
+	}
+	before, apiErr := f.manager.State(f.roomID, f.players[0].PlayerID, nil)
+	if apiErr != nil {
+		t.Fatalf("running state: %v", apiErr)
+	}
+	for playerID, roleID := range dealt {
+		if playerID != f.players[0].PlayerID && strings.Contains(string(before.State), `"`+roleID+`"`) {
+			t.Fatalf("running public state leaked %s's role: %s", playerID, before.State)
+		}
+	}
+
+	checkRoster := func(state json.RawMessage) {
+		t.Helper()
+		var public struct {
+			Players []struct {
+				ID       string `json:"id"`
+				Revealed bool   `json:"revealed"`
+				Role     *struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+					Camp string `json:"camp"`
+				} `json:"role"`
+				HP int `json:"hp"`
+			} `json:"players"`
+		}
+		if err := json.Unmarshal(state, &public); err != nil {
+			t.Fatalf("decode settlement: %v", err)
+		}
+		if len(public.Players) != len(dealt) || strings.Contains(string(state), `"win_condition"`) {
+			t.Fatalf("settlement omitted players or leaked private data: %s", state)
+		}
+		for _, player := range public.Players {
+			if !player.Revealed || player.Role == nil || player.Role.ID != dealt[player.ID] ||
+				player.Role.Name == "" || player.Role.Camp == "" || player.HP <= 0 {
+				t.Errorf("settlement role for %s: %+v, want %s", player.ID, player, dealt[player.ID])
+			}
+		}
+	}
+
+	mark := f.sink.window()
+	created, apiErr := f.manager.lookup(f.roomID)
+	if apiErr != nil {
+		t.Fatalf("lookup room: %v", apiErr)
+	}
+	f.manager.concede(created, f.players[0].PlayerID, "disconnect")
+	for _, viewer := range f.players {
+		var pushed bool
+		for _, delivered := range f.sink.forPlayer(mark, viewer.PlayerID) {
+			if delivered.message.Type == api.MsgState {
+				checkRoster(delivered.message.State)
+				pushed = true
+			}
+		}
+		if !pushed {
+			t.Errorf("no terminal state pushed to %s", viewer.PlayerID)
+		}
+		f.manager.PresenceChanged(viewer.PlayerID)
+		reconnected, apiErr := f.manager.State(f.roomID, viewer.PlayerID, nil)
+		if apiErr != nil {
+			t.Fatalf("terminal state for %s: %v", viewer.PlayerID, apiErr)
+		}
+		checkRoster(reconnected.State)
+	}
+}
+
 // panickingEngine 是一个必定 panic 的假引擎，用于验证调用边界的兜底。
 //
 // 回归背景：Core 是进程内库调用，一次 panic 会带走整个 Server；桥接层必须 recover
@@ -688,6 +823,30 @@ func TestTurnTimerAutoPlaysAndConcedes(t *testing.T) {
 		}
 		if result.Conceder == "" {
 			t.Error("认输者不该为空")
+		}
+		settlement, apiErr := f.manager.State(f.roomID, f.players[0].PlayerID, nil)
+		if apiErr != nil {
+			t.Fatalf("settlement state: %v", apiErr)
+		}
+		var public struct {
+			Players []struct {
+				Revealed bool            `json:"revealed"`
+				Role     json.RawMessage `json:"role"`
+			} `json:"players"`
+		}
+		if err := json.Unmarshal(settlement.State, &public); err != nil {
+			t.Fatalf("decode settlement state: %v", err)
+		}
+		if len(public.Players) != len(f.players) {
+			t.Fatalf("settlement players = %d, want %d", len(public.Players), len(f.players))
+		}
+		for index, player := range public.Players {
+			if !player.Revealed || len(player.Role) == 0 || string(player.Role) == "null" {
+				t.Errorf("settlement player %d role is not revealed: %+v", index, player)
+			}
+		}
+		if string(settlement.LegalActions) != "[]" {
+			t.Errorf("settlement legal_actions = %s, want []", settlement.LegalActions)
 		}
 	})
 

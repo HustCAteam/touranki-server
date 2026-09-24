@@ -76,13 +76,24 @@ func TestEventsForFiltersPrivateEvents(t *testing.T) {
 		seq: 6,
 		ok:  true,
 		events: []coreEvent{
+			{seq: 1, visibility: "public", raw: json.RawMessage(`{"seq":1,"type":"game_started","visibility":"public"}`)},
 			{seq: 6, visibility: "public", raw: json.RawMessage(`{"seq":6,"type":"move","visibility":"public"}`)},
 			{seq: 6, visibility: "private", to: []string{"p-1", "p-3"}, raw: json.RawMessage(`{"seq":6,"type":"klein_drawn","visibility":"private","to":["p-1","p-3"]}`)},
 			{seq: 6, visibility: "private", to: []string{"p-2"}, raw: json.RawMessage(`{"seq":6,"type":"klein_drawn","visibility":"private","to":["p-2"]}`)},
 		},
 	}
 
-	visibleToFirst := string(eventsFor(result, "p-1"))
+	messages := messagesFor(result, "p-1")
+	if len(messages) != 1 || messages[0].Type != api.MsgState {
+		t.Fatal("live state and events must be delivered atomically")
+	}
+	visibleToFirst := string(messages[0].Events)
+	if strings.Contains(visibleToFirst, `"type":"game_started"`) {
+		t.Errorf("live action replayed older history: %s", visibleToFirst)
+	}
+	if history := string(eventsFor(result, "p-1", 0)); !strings.Contains(history, `"type":"game_started"`) {
+		t.Errorf("snapshot history lost earlier events: %s", history)
+	}
 	if !strings.Contains(visibleToFirst, `"type":"move"`) {
 		t.Errorf("public event missing for p-1: %s", visibleToFirst)
 	}
@@ -92,7 +103,7 @@ func TestEventsForFiltersPrivateEvents(t *testing.T) {
 	if strings.Contains(visibleToFirst, `"to":["p-2"]`) {
 		t.Errorf("p-1 saw p-2's private event: %s", visibleToFirst)
 	}
-	if events := eventsFor(outcome{ok: true}, "p-1"); events != nil {
+	if events := eventsFor(outcome{ok: true}, "p-1", 0); events != nil {
 		t.Errorf("no events must yield nil (省略字段), got %s", string(events))
 	}
 }
@@ -101,5 +112,47 @@ func TestMessagesForSkipsEverythingOnFailure(t *testing.T) {
 	failed := outcome{seq: 7, ok: false, err: api.NewError("ILLEGAL_ACTION", "target is out of range")}
 	if messages := messagesFor(failed, "p-1"); len(messages) != 0 {
 		t.Fatalf("failed outcome must not produce state/events, got %d messages", len(messages))
+	}
+}
+
+func TestRevealAllRolesBuildsPublicSettlementRoster(t *testing.T) {
+	state := json.RawMessage(`{
+		"phase":"running",
+		"players":[
+			{"id":"p-1","revealed":false,"role":null,"damage":2},
+			{"id":"p-2","revealed":false,"role":null,"damage":4}
+		]
+	}`)
+	views := map[string]coreView{
+		"p-1": {Private: json.RawMessage(`{"role_card":{"id":"cirno","name":"琪露诺","camp":"yajiuma","hp":9,"win_condition":"secret one"}}`)},
+		"p-2": {Private: json.RawMessage(`{"role_card":{"id":"marisa","name":"雾雨魔理沙","camp":"jiki","hp":12,"win_condition":"secret two"}}`)},
+	}
+
+	revealed := revealAllRoles(state, views)
+	if strings.Contains(string(revealed), "secret one") || strings.Contains(string(revealed), "secret two") {
+		t.Fatalf("settlement state leaked private win-condition text: %s", revealed)
+	}
+	var decoded struct {
+		Players []struct {
+			ID       string `json:"id"`
+			Revealed bool   `json:"revealed"`
+			HP       int    `json:"hp"`
+			Role     struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+				Camp string `json:"camp"`
+			} `json:"role"`
+		} `json:"players"`
+	}
+	if err := json.Unmarshal(revealed, &decoded); err != nil {
+		t.Fatalf("decode revealed state: %v", err)
+	}
+	if len(decoded.Players) != 2 {
+		t.Fatalf("players = %d, want 2", len(decoded.Players))
+	}
+	for _, player := range decoded.Players {
+		if !player.Revealed || player.Role.ID == "" || player.Role.Name == "" || player.Role.Camp == "" || player.HP <= 0 {
+			t.Errorf("settlement player not fully revealed: %+v", player)
+		}
 	}
 }

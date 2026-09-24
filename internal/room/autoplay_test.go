@@ -22,115 +22,85 @@ import (
 // Core 会拒绝 pass；代打失败却照样记了玩家一次超时，连续几轮就把玩家判认输 ——
 // 相当于「因为服务器不会打，判玩家输」。现在改为依次尝试候选动作，只有真正打出动作才记超时。
 
-// TestAutoActionsAttackStepListsAttackFallbacks 覆盖攻击步骤的候选：
-// pass → 逐个合法目标 → 「射程内全体」（持有歌仙与动物时必须正好命中全体，单目标会被拒）。
-func TestAutoActionsAttackStepListsAttackFallbacks(t *testing.T) {
-	created := &room{
-		turnPlayer:         "p-1",
-		turnStep:           "attack",
-		legalAttackTargets: []string{"p-2", "p-3"},
+func TestAutomaticActionsPreserveCoreActions(t *testing.T) {
+	legal := []tourankicore.LegalAction{
+		{Type: "pass"},
+		{Type: "attack", Targets: []string{"p-2"}},
+		{Type: "attack", Targets: []string{"p-3"}},
+		{Type: "attack", Targets: []string{"p-2", "p-3"}, AttackAll: true},
 	}
 
-	actions := created.autoActions()
-	if len(actions) != 4 {
-		t.Fatalf("候选数 = %d, want 4（pass + 两个单目标 + 全体）：%v", len(actions), actions)
+	actions := automaticActions(legal, false)
+	if len(actions) != len(legal) {
+		t.Fatalf("候选数 = %d, want %d", len(actions), len(legal))
 	}
 	if got := canonicalJSON(t, actions[0]); got != `{"type":"pass"}` {
-		t.Errorf("第一个候选 = %s, want pass（能放弃就先放弃）", got)
+		t.Errorf("超时代打第一候选 = %s, want pass", got)
+	}
+	if got := canonicalJSON(t, actions[3]); got != `{"attack_all":true,"targets":["p-2","p-3"],"type":"attack"}` {
+		t.Errorf("Master Spark 全体攻击 = %s", got)
 	}
 
-	targets := make(map[string]bool)
-	for _, action := range actions[1:3] {
-		var parsed struct {
-			Type    string   `json:"type"`
-			Targets []string `json:"targets"`
-		}
-		if err := json.Unmarshal(action, &parsed); err != nil {
-			t.Fatalf("unmarshal %s: %v", action, err)
-		}
-		if parsed.Type != "attack" || len(parsed.Targets) != 1 {
-			t.Fatalf("候选 = %s, want 单目标 attack", action)
-		}
-		targets[parsed.Targets[0]] = true
-	}
-	if !targets["p-2"] || !targets["p-3"] {
-		t.Errorf("单目标候选 = %v, want 含 p-2 与 p-3", targets)
-	}
-	if got := canonicalJSON(t, actions[3]); got != `{"targets":["p-2","p-3"],"type":"attack"}` {
-		t.Errorf("最后一个候选 = %s, want 射程内全体 [p-2 p-3]", got)
-	}
-}
-
-func TestBotActionsPreferAttackBeforePass(t *testing.T) {
-	created := &room{
-		turnStep:           "attack",
-		legalAttackTargets: []string{"p-2"},
-	}
-
-	actions := created.botActions()
-	if len(actions) != 2 {
-		t.Fatalf("候选数 = %d, want 2：%v", len(actions), actions)
-	}
-	if got := canonicalJSON(t, actions[0]); got != `{"targets":["p-2"],"type":"attack"}` {
+	bot := automaticActions(legal, true)
+	if got := canonicalJSON(t, bot[0]); got != `{"targets":["p-2"],"type":"attack"}` {
 		t.Errorf("Bot 第一候选 = %s, want attack", got)
 	}
-	if got := canonicalJSON(t, actions[1]); got != `{"type":"pass"}` {
-		t.Errorf("Bot 最后候选 = %s, want pass 回退", got)
+	if got := canonicalJSON(t, bot[len(bot)-1]); got != `{"type":"pass"}` {
+		t.Errorf("Bot 最后候选 = %s, want pass", got)
 	}
 }
 
-// TestAutoActionsOtherSteps 覆盖其余步骤的候选：移动掷骰、场所放弃、有 pending 时回应第一个选项。
-func TestAutoActionsOtherSteps(t *testing.T) {
-	tests := []struct {
-		name      string
-		created   *room
-		wantCount int
-		wantFirst string
-	}{
-		{
-			name:      "移动步骤掷骰",
-			created:   &room{turnStep: "move"},
-			wantCount: 1,
-			wantFirst: `{"type":"move","mode":"dice"}`,
-		},
-		{
-			name:      "场所步骤放弃",
-			created:   &room{turnStep: "area"},
-			wantCount: 1,
-			wantFirst: `{"type":"pass"}`,
-		},
-		{
-			name:      "yes_no 询问取最后一个选项（不使用）",
-			created:   &room{turnStep: "turn_start", pendingTo: "p-2", pendingRaw: json.RawMessage(`{"prompt_id":"pr-2","kind":"yes_no","options":[{"value":true},{"value":false}]}`)},
-			wantCount: 1,
-			wantFirst: `{"type":"respond","prompt_id":"pr-2","value":false}`,
-		},
-		{
-			name:      "有 pending 时回应第一个选项",
-			created:   &room{turnStep: "attack", pendingTo: "p-2", pendingRaw: json.RawMessage(`{"prompt_id":"pr-1","options":[{"value":"obey"},{"value":"nothing"}]}`)},
-			wantCount: 1,
-			wantFirst: `{"type":"respond","prompt_id":"pr-1","value":"obey"}`,
-		},
-		{
-			name:      "无法代打的步骤没有候选",
-			created:   &room{turnStep: "turn_start"},
-			wantCount: 0,
-			wantFirst: "",
-		},
-	}
+func TestAutomaticActionsPromptPolicy(t *testing.T) {
+	t.Run("allow_pass", func(t *testing.T) {
+		legal := []tourankicore.LegalAction{
+			{Type: "respond", PromptID: "pr-1", Value: json.RawMessage("true")},
+			{Type: "respond", PromptID: "pr-1", Value: json.RawMessage("false")},
+			{Type: "pass", PromptID: "pr-1"},
+		}
+		actions := automaticActions(legal, false)
+		if got := canonicalJSON(t, actions[0]); got != `{"prompt_id":"pr-1","type":"pass"}` {
+			t.Errorf("第一候选 = %s, want prompt pass", got)
+		}
+	})
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			actions := tt.created.autoActions()
-			if len(actions) != tt.wantCount {
-				t.Fatalf("候选数 = %d, want %d：%v", len(actions), tt.wantCount, actions)
-			}
-			if tt.wantCount > 0 {
-				if got, want := canonicalJSON(t, actions[0]), canonicalJSON(t, json.RawMessage(tt.wantFirst)); got != want {
-					t.Errorf("第一个候选 = %s, want %s", got, want)
-				}
-			}
-		})
+	t.Run("required_yes_no_prefers_false", func(t *testing.T) {
+		legal := []tourankicore.LegalAction{
+			{Type: "respond", PromptID: "pr-2", Value: json.RawMessage("true")},
+			{Type: "respond", PromptID: "pr-2", Value: json.RawMessage("false")},
+		}
+		actions := automaticActions(legal, false)
+		if got := canonicalJSON(t, actions[0]); got != `{"prompt_id":"pr-2","type":"respond","value":false}` {
+			t.Errorf("第一候选 = %s, want false response", got)
+		}
+	})
+
+	t.Run("selection_keeps_core_order", func(t *testing.T) {
+		legal := []tourankicore.LegalAction{
+			{Type: "respond", PromptID: "pr-3", Value: json.RawMessage(`"obey"`)},
+			{Type: "respond", PromptID: "pr-3", Value: json.RawMessage(`"nothing"`)},
+		}
+		actions := automaticActions(legal, false)
+		if got := canonicalJSON(t, actions[0]); got != `{"prompt_id":"pr-3","type":"respond","value":"obey"}` {
+			t.Errorf("第一候选 = %s, want first Core option", got)
+		}
+	})
+}
+
+func TestAutomaticActionsNormalPriority(t *testing.T) {
+	legal := []tourankicore.LegalAction{
+		{Type: "ability", Ability: "utsuho_mega_flare", Params: map[string]string{"slot": "0"}},
+		{Type: "move", Mode: "adjacent", Slot: new(1)},
+		{Type: "move", Mode: "dice"},
+	}
+	actions := automaticActions(legal, false)
+	if len(actions) != 3 {
+		t.Fatalf("候选数 = %d, want 3", len(actions))
+	}
+	if got := canonicalJSON(t, actions[0]); got != `{"mode":"dice","type":"move"}` {
+		t.Errorf("第一候选 = %s, want dice move", got)
+	}
+	if got := canonicalJSON(t, actions[len(actions)-1]); !strings.Contains(got, `"type":"ability"`) {
+		t.Errorf("主动能力应排在普通行动之后，实际 %s", got)
 	}
 }
 
@@ -203,11 +173,12 @@ func canonicalJSON(t *testing.T, raw json.RawMessage) string {
 // 「必须攻击」等规则情境下才会拒绝 pass，这类局面很难在房间层构造出来。
 type scriptedCore struct {
 	mu     sync.Mutex
-	seen   []string        // 收到的动作摘要序列
-	reject map[string]bool // action.type → 是否拒绝
-	// rejectShortAttack 模拟「歌仙与动物」：单目标攻击会被拒绝，只有正好命中全体才行。
-	rejectShortAttack bool
-	actors            []string // create 请求里的玩家 id（用于组装 state）
+	seen   []string                   // 收到的动作摘要序列
+	reject map[string]bool            // action.type → 是否拒绝
+	legal  []tourankicore.LegalAction // Core 权威枚举的动作
+	// requireAttackAll 模拟只接受 Master Spark 显式全体攻击的规则。
+	requireAttackAll bool
+	actors           []string // create 请求里的玩家 id（用于组装 state）
 }
 
 func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
@@ -215,9 +186,10 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 		RequestID string `json:"request_id"`
 		GameID    string `json:"game_id"`
 		Action    struct {
-			Type    string   `json:"type"`
-			Targets []string `json:"targets"`
-			Players []struct {
+			Type      string   `json:"type"`
+			Targets   []string `json:"targets"`
+			AttackAll bool     `json:"attack_all"`
+			Players   []struct {
 				ID string `json:"id"`
 			} `json:"players"`
 		} `json:"action"`
@@ -228,8 +200,13 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 
 	c.mu.Lock()
 	c.seen = append(c.seen, parsed.Action.Type)
-	if parsed.Action.Type == "attack" && len(parsed.Action.Targets) == 1 {
-		c.seen[len(c.seen)-1] = "attack:1"
+	if parsed.Action.Type == "attack" {
+		switch {
+		case parsed.Action.AttackAll:
+			c.seen[len(c.seen)-1] = "attack:all"
+		case len(parsed.Action.Targets) == 1:
+			c.seen[len(c.seen)-1] = "attack:1"
+		}
 	}
 	if parsed.Action.Type == "create" {
 		c.actors = c.actors[:0]
@@ -238,7 +215,7 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 		}
 	}
 	reject := c.reject[parsed.Action.Type]
-	if c.rejectShortAttack && parsed.Action.Type == "attack" && len(parsed.Action.Targets) == 1 {
+	if c.requireAttackAll && parsed.Action.Type == "attack" && !parsed.Action.AttackAll {
 		reject = true
 	}
 	state := c.state()
@@ -254,12 +231,11 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 		parsed.RequestID, parsed.GameID, state)), nil
 }
 
-// LegalActions 为脚本假引擎给出「没有可提交动作」的默认值。
-//
-// 注意事项：代打（autoActions）走的是 Core 状态里的 turn.step / pending，
-// 不依赖合法动作列表；这里只需满足 coreEngine 接口。
+// LegalActions 返回测试显式配置的权威动作列表。
 func (c *scriptedCore) LegalActions(string, string) ([]tourankicore.LegalAction, error) {
-	return nil, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]tourankicore.LegalAction(nil), c.legal...), nil
 }
 
 // state 组装一份「进行中」的状态（调用方需持有锁）。
@@ -272,17 +248,9 @@ func (c *scriptedCore) state() json.RawMessage {
 			first = id
 		}
 	}
-	// 合法攻击目标 = 除行动者自己以外的全部玩家（脚本里的「射程内全体」）。
-	legal := make([]string, 0, len(c.actors))
-	for index, id := range c.actors {
-		if index == 0 {
-			continue
-		}
-		legal = append(legal, fmt.Sprintf("%q", id))
-	}
 	return json.RawMessage(fmt.Sprintf(
-		`{"phase":"running","round":1,"turn":{"player":%q,"step":"move","extra_turns":0,"legal_attack_targets":[%s]},"players":[%s]}`,
-		first, strings.Join(legal, ","), strings.Join(players, ",")))
+		`{"phase":"running","round":1,"turn":{"player":%q,"step":"move","extra_turns":0},"players":[%s]}`,
+		first, strings.Join(players, ",")))
 }
 
 func (c *scriptedCore) actions() []string {
@@ -362,7 +330,11 @@ func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
 	target.mu.Lock()
 	target.turnPlayer = actor
 	target.turnStep = "attack"
-	target.legalAttackTargets = []string{players[1].PlayerID, players[2].PlayerID}
+	core.legal = []tourankicore.LegalAction{
+		{Type: "pass"},
+		{Type: "attack", Targets: []string{players[1].PlayerID}},
+		{Type: "attack", Targets: []string{players[2].PlayerID}},
+	}
 	target.deadline = clock.Now().Add(-time.Second) // 已超时
 	target.mu.Unlock()
 
@@ -393,13 +365,12 @@ func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
 	}
 }
 
-// TestAutoPlayTriesWholeRangeAttack 覆盖「歌仙与动物」这类要求正好命中射程内全体的攻击。
+// TestAutoPlayPreservesExplicitAttackAll 覆盖 Master Spark 的显式全体攻击模式。
 //
-// 背景：攻击不是「任选一个目标」—— 持有歌仙与动物（射程内全体）时单目标攻击会被 Core 拒绝，
-// 而「只要有可能就必须攻击」的玩家又不能 pass。代打必须先试单目标、再试「射程内全体」，
-// 否则候选全部失败，房间会一直顺延时限（永久卡住）。
-func TestAutoPlayTriesWholeRangeAttack(t *testing.T) {
-	core := &scriptedCore{reject: map[string]bool{"pass": true}, rejectShortAttack: true}
+// Master Spark 不能由「targets 恰好包含全体」推断；请求必须保留 Core 合法动作里的
+// attack_all=true。代打会先试单目标，再提交显式全体攻击，否则房间会永久顺延时限。
+func TestAutoPlayPreservesExplicitAttackAll(t *testing.T) {
+	core := &scriptedCore{reject: map[string]bool{"pass": true}, requireAttackAll: true}
 	manager, players, roomID, clock := newScriptedFixture(t, core)
 
 	manager.mu.Lock()
@@ -412,7 +383,12 @@ func TestAutoPlayTriesWholeRangeAttack(t *testing.T) {
 	target.mu.Lock()
 	target.turnPlayer = players[0].PlayerID
 	target.turnStep = "attack"
-	target.legalAttackTargets = []string{players[1].PlayerID, players[2].PlayerID}
+	core.legal = []tourankicore.LegalAction{
+		{Type: "pass"},
+		{Type: "attack", Targets: []string{players[1].PlayerID}},
+		{Type: "attack", Targets: []string{players[2].PlayerID}},
+		{Type: "attack", Targets: []string{players[1].PlayerID, players[2].PlayerID}, AttackAll: true},
+	}
 	target.deadline = clock.Now().Add(-time.Second)
 	target.mu.Unlock()
 
@@ -420,17 +396,17 @@ func TestAutoPlayTriesWholeRangeAttack(t *testing.T) {
 
 	actions := core.actions()
 	if len(actions) < 4 {
-		t.Fatalf("代打只发了 %v, want [..., pass, attack:1, attack:1, attack]", actions)
+		t.Fatalf("代打只发了 %v, want [..., pass, attack:1, attack:1, attack:all]", actions)
 	}
 	tail := actions[len(actions)-4:]
-	if tail[0] != "pass" || tail[3] != "attack" {
-		t.Fatalf("代打动作序列结尾 = %v, want [pass attack:1 attack:1 attack]", tail)
+	if tail[0] != "pass" || tail[3] != "attack:all" {
+		t.Fatalf("代打动作序列结尾 = %v, want [pass attack:1 attack:1 attack:all]", tail)
 	}
 
 	target.mu.Lock()
 	deadline := target.deadline
 	target.mu.Unlock()
 	if !deadline.After(clock.Now()) {
-		t.Error("打出「射程内全体」攻击之后时限应当被重挂")
+		t.Error("打出 Master Spark 显式全体攻击之后时限应当被重挂")
 	}
 }

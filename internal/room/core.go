@@ -98,18 +98,10 @@ type outcome struct {
 	events    []coreEvent
 	// finished 表示本次结果让对局结束。
 	finished bool
-	// turnPlayer 是 Core 给出的当前回合玩家；turnStep 是当前回合步骤；round 是轮次。
-	//
-	// 注意事项：协议里没有「第几个回合」字段（state.turn 只有 player/step/extra_turns），
-	// 轮次用 state.round —— 同一名玩家每轮只行动一次，因此它足以给「同一回合只记一次超时」做键。
+	// turnPlayer / turnStep / round 是计时与 Bot 调度所需的最小公开投影。
 	turnPlayer string
 	turnStep   string
 	round      int
-	// legalAttackTargets 是 state.turn.legal_attack_targets：当前回合玩家此刻能打的人。
-	//
-	// 注意事项：它不是「存活玩家」的别名 —— 攻击规则要求命中射程内全体（歌仙与动物），
-	// 因此代打必须按这份名单组候选，而不是猜。
-	legalAttackTargets []string
 }
 
 // coreEvent 保留事件原文，只解析分发所需的可见性字段（README §7）。
@@ -243,14 +235,9 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 			Result json.RawMessage `json:"result"`
 			Round  int             `json:"round"`
 			Turn   struct {
-				Player             string   `json:"player"`
-				Step               string   `json:"step"`
-				LegalAttackTargets []string `json:"legal_attack_targets"`
+				Player string `json:"player"`
+				Step   string `json:"step"`
 			} `json:"turn"`
-			Players []struct {
-				ID    string `json:"id"`
-				Alive bool   `json:"alive"`
-			} `json:"players"`
 		}
 		if err := json.Unmarshal(parsed.State, &state); err != nil {
 			return outcome{}, fmt.Errorf("room: decode state: %w", err)
@@ -259,7 +246,6 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 		result.turnPlayer = state.Turn.Player
 		result.turnStep = state.Turn.Step
 		result.round = state.Round
-		result.legalAttackTargets = append(result.legalAttackTargets[:0], state.Turn.LegalAttackTargets...)
 	}
 	return result, nil
 }
