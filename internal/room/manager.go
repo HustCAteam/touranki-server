@@ -19,7 +19,7 @@ import (
 	"touranki-server/internal/session"
 )
 
-// 人数与命名约束（README 5.2）。
+// 人数与命名约束（docs/server.md）。
 const (
 	MinPlayers  = 3
 	MaxPlayers  = 8
@@ -64,7 +64,7 @@ type Options struct {
 	BotActionDelay time.Duration
 }
 
-// 回合计时的默认值（README §11 的实现选择）。
+// 回合计时的默认值（docs/server.md 的实现选择）。
 const (
 	defaultTurnTimeout     = 60 * time.Second
 	defaultTimeoutStrikes  = 3
@@ -77,8 +77,8 @@ const (
 // 注意事项：
 //   - 锁序固定为 manager.mu → room.mu；绝不在持有 room.mu 时获取 manager.mu。
 //   - Sink.Deliver 在持有 room.mu 时调用，以保证同一房间的推送顺序与状态变更一致。
-//   - 一个玩家同一时刻只能在一个房间内（README §8）。
-//   - 房间只在内存中保存，没有落盘与回收策略（README OPEN-5）：空房间立即删除，
+//   - 一个玩家同一时刻只能在一个房间内（docs/server.md）。
+//   - 房间只在内存中保存，没有落盘与回收策略（docs/server.md）：空房间立即删除，
 //     运行中的房间保留到进程结束。
 type Manager struct {
 	mu       sync.Mutex
@@ -446,7 +446,7 @@ func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 	return snapshot, nil
 }
 
-// Start 由房主开始对局：Server 依次调用 Core 的 create 与 start（README 5.2）。
+// Start 由房主开始对局：Server 依次调用 Core 的 create 与 start（docs/server.md）。
 //
 // 返回值：
 //   - *api.Room：开局后的房间快照。
@@ -530,7 +530,7 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 	return snapshot, nil
 }
 
-// Action 把一条玩家操作转发给 Core，并按可见性分发给房间成员（README §6.4、§7）。
+// Action 把一条玩家操作转发给 Core，并按可见性分发给房间成员（docs/server.md）。
 //
 // 参数：
 //   - ctx context.Context：调用上下文。
@@ -543,7 +543,7 @@ func (m *Manager) Start(roomID, playerID string) (*api.Room, *api.Error) {
 //   - *api.Error：请求根本没到达对局时（房间不存在 / 不是成员）非空，供调用方记录。
 //
 // 注意事项：无论成功失败，本方法都会自行投递 `response` 消息，并保证它先于该操作
-// 引起的 `state` / `events`（README 6.5）。失败不改变任何状态（Core 保证）。
+// 引起的 `state` / `events`（docs/server.md）。失败不改变任何状态（Core 保证）。
 func (m *Manager) Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage) *api.Error {
 	_, apiErr := m.applyAction(ctx, roomID, playerID, requestID, action, false)
 	return apiErr
@@ -614,7 +614,7 @@ func (m *Manager) applyAction(ctx context.Context, roomID, playerID, requestID s
 	return true, nil
 }
 
-// State 返回某玩家的对局视图（README 5.4）。
+// State 返回某玩家的对局视图（docs/server.md）。
 //
 // 参数：
 //   - roomID string：房间 id。
@@ -637,7 +637,7 @@ func (m *Manager) State(roomID, playerID string, sinceSeq *int64) (*api.RoomStat
 	}
 	snapshot := m.snapshot(created)
 	if created.gameID == "" {
-		// 尚未开局：没有任何属于玩家的对局内操作（README 5.4 的 legal_actions 为空数组）。
+		// 尚未开局：没有任何属于玩家的对局内操作（docs/server.md 的 legal_actions 为空数组）。
 		return &api.RoomState{Room: snapshot, LegalActions: legalActionsEmpty}, nil
 	}
 
@@ -840,7 +840,7 @@ func (m *Manager) pushRoom(created *room) {
 
 // pushOutcome 按收件人切分并投递 state / events。
 //
-// 注意事项：调用方必须持有 created.mu。state 消息另带两项按收件人算的信息（README 6.3）：
+// 注意事项：调用方必须持有 created.mu。state 消息另带两项按收件人算的信息（docs/server.md）：
 // legal_actions（该收件人此刻能提交的全部 action）与 waiting_for（当前询问的归属玩家）。
 func (m *Manager) pushOutcome(created *room, result outcome) {
 	terminal := result.finished || created.phase == api.PhaseFinished
@@ -882,7 +882,7 @@ func (m *Manager) deliver(playerID string, message api.ServerMessage) {
 	sink.Deliver(playerID, message)
 }
 
-// legalActionsFor 取某收件人此刻可以合法提交的 action 列表（README 5.4 / 6.3）。
+// legalActionsFor 取某收件人此刻可以合法提交的 action 列表（docs/server.md）。
 //
 // 参数：
 //   - gameID string：对局 id。

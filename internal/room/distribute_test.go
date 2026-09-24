@@ -8,7 +8,7 @@ import (
 	"touranki-server/internal/api"
 )
 
-// 本文件覆盖「按收件人切分」这条核心契约（README §7）：Core 的广播响应里带着每个
+// 本文件覆盖「按收件人切分」这条核心契约（docs/server.md）：Core 的广播响应里带着每个
 // 玩家的私牌，分发必须只把本人那份交给本人。
 
 func TestMessagesForKeepsPrivateViewsApart(t *testing.T) {

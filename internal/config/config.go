@@ -1,4 +1,4 @@
-// Package config 读取 Server 的运行配置（README §11）。
+// Package config 读取 Server 的运行配置（docs/server.md）。
 package config
 
 import (
@@ -11,7 +11,7 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-// 环境变量名（README §11）。
+// 环境变量名（docs/server.md）。
 const (
 	EnvAddr            = "TOURANKI_ADDR"
 	EnvLogLevel        = "TOURANKI_LOG_LEVEL"
@@ -30,7 +30,7 @@ type Config struct {
 	LogLevel zapcore.Level
 	// LogFormat 是 "json" 或 "console"，默认 json。
 	LogFormat string
-	// AllowedOrigins 是允许的前端来源白名单；为空表示只允许同源（README §11）。
+	// AllowedOrigins 是允许的前端来源白名单；为空表示只允许同源（docs/server.md）。
 	//
 	// 注意事项：它同时约束 HTTP 的 CORS 与 WebSocket 握手的 Origin 校验。
 	AllowedOrigins []string
@@ -130,7 +130,7 @@ func value(key, fallback string) string {
 //   - bool：允许时为 true。
 //
 // 注意事项：Origin 为空表示非浏览器客户端（curl、测试）以外的场景，一律放行；
-// 同源（Origin 与 Host 一致）始终放行；白名单为空时只允许同源（README §11）。
+// 同源（Origin 与 Host 一致）始终放行；白名单为空时只允许同源（docs/server.md）。
 func (c Config) OriginAllowed(origin, host string) bool {
 	if origin == "" {
 		return true

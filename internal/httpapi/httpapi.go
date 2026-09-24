@@ -1,8 +1,8 @@
 // Package httpapi 实现前端可见的 HTTP 接口：路由、鉴权、CORS 与响应信封
-// （README 第 4、5、8、9 节）。
+// （docs/server.md）。
 //
 // 注意事项：本包只做协议层的事——字段格式校验、身份识别、错误码到 HTTP 状态的映射
-// 与响应封装。游戏规则、对局状态与可见性分发都不在这里（README §1、§7）；房间能力
+// 与响应封装。游戏规则、对局状态与可见性分发都不在这里（docs/server.md）；房间能力
 // 由 Rooms 接口注入，本包不感知房间管理器的实现。
 package httpapi
 
@@ -25,16 +25,16 @@ import (
 	"touranki-server/internal/session"
 )
 
-// ServerVersion 是 GET /api/v1/version 的 server 字段（README §10）。
+// ServerVersion 是 GET /api/v1/version 的 server 字段（docs/server.md）。
 const ServerVersion = "0.1.0"
 
 // MaxBodyBytes 是 HTTP 请求体的字节上限。
 //
-// 注意事项：README 未规定数值；1 MiB 足以容纳任何合法请求（含完整 ruleset），
+// 注意事项：docs/server.md 未规定数值；1 MiB 足以容纳任何合法请求（含完整 ruleset），
 // 超过即按 BAD_MESSAGE 拒绝，避免无界读入。
 const MaxBodyBytes = 1 << 20
 
-// 房间参数取值范围（README 5.2：人数 3～8、默认 8；房间名 1～32 字符）。
+// 房间参数取值范围（docs/server.md：人数 3～8、默认 8；房间名 1～32 字符）。
 const (
 	minRoomPlayers     = 3
 	maxRoomPlayers     = 8
@@ -47,7 +47,7 @@ const (
 // 注意事项：Go 惯例是在使用方声明接口——HTTP 层只依赖这些方法，测试可用内存替身
 // 替换，房间内部实现不会泄漏进来。
 type Rooms interface {
-	// Create 创建房间，创建者成为房主并加入；ruleset 原样转发（README 5.2）。
+	// Create 创建房间，创建者成为房主并加入；ruleset 原样转发（docs/server.md）。
 	Create(hostPlayerID, name string, maxPlayers int, isPublic bool, ruleset json.RawMessage, seed *int64) (*api.Room, *api.Error)
 	// Join 加入房间。
 	Join(roomID, playerID string) (*api.Room, *api.Error)
@@ -57,7 +57,7 @@ type Rooms interface {
 	Ready(roomID, playerID string, ready bool) (*api.Room, *api.Error)
 	// SetBots 调整测试 Bot 数量，仅房主可用。
 	SetBots(roomID, playerID string, count int) (*api.Room, *api.Error)
-	// Start 开始对局，仅有房主可调用（README §5）；要求全员已准备。
+	// Start 开始对局，仅有房主可调用（docs/server.md）；要求全员已准备。
 	Start(roomID, playerID string) (*api.Room, *api.Error)
 	// Snapshot 返回房间快照。
 	Snapshot(roomID string) (*api.Room, *api.Error)
@@ -69,14 +69,14 @@ type Rooms interface {
 
 // Deps 是 New 的依赖集合。
 type Deps struct {
-	// Config 是运行配置；其中 AllowedOrigins 决定 CORS 白名单（README §11）。
+	// Config 是运行配置；其中 AllowedOrigins 决定 CORS 白名单（docs/server.md）。
 	Config config.Config
-	// Sessions 是会话表，提供 token → 玩家 的映射（README §8）。
+	// Sessions 是会话表，提供 token → 玩家 的映射（docs/server.md）。
 	Sessions *session.Store
 	// Rooms 是房间管理器。
 	Rooms Rooms
 	// WS 是 WebSocket 处理器，挂载在 /api/v1/ws；握手 Origin 校验与 auth 消息
-	// 由它自己负责（README §6）。
+	// 由它自己负责（docs/server.md）。
 	//
 	// 注意事项：为 nil 时该路径返回 INTERNAL，便于只测 REST 的场景。
 	WS http.Handler
@@ -103,7 +103,7 @@ type handler struct {
 // 返回值：
 //   - http.Handler：已完成路由、CORS 与访问日志包装的处理器；调用方只需挂到监听地址上。
 //
-// 注意事项：房间管理器自己通过 Sink 推送 WebSocket 消息（README §7），因此 REST
+// 注意事项：房间管理器自己通过 Sink 推送 WebSocket 消息（docs/server.md），因此 REST
 // 处理器只负责「应答本次请求」，不通知任何客户端。
 func New(deps Deps) http.Handler {
 	h := &handler{
@@ -123,7 +123,7 @@ func New(deps Deps) http.Handler {
 	mux := http.NewServeMux()
 	seen := make(map[string]bool, 12)
 	// route 注册一条带方法的业务路由，并为同一路径补一条「方法不允许」兜底。
-	// 注意事项：Go 1.22+ 的 mux 中 "GET /x" 比 "/x" 更具体，两者不冲突（README §4）。
+	// 注意事项：Go 1.22+ 的 mux 中 "GET /x" 比 "/x" 更具体，两者不冲突（docs/server.md）。
 	route := func(method, path string, next http.Handler) {
 		mux.Handle(method+" "+path, next)
 		if !seen[path] {
@@ -157,7 +157,7 @@ func New(deps Deps) http.Handler {
 // authed 是已鉴权请求的处理器；sess 由 token 解析而来。
 type authed func(w http.ResponseWriter, r *http.Request, sess session.Session)
 
-// protect 用 Bearer token 鉴权后再交给 next（README §8）。
+// protect 用 Bearer token 鉴权后再交给 next（docs/server.md）。
 //
 // 参数：
 //   - next authed：鉴权通过后的处理器。
@@ -188,7 +188,7 @@ func (h *handler) protect(next authed) http.Handler {
 }
 
 // cors 处理跨域请求：白名单跨域写 CORS 头，预检请求单独应答，未列入白名单的来源
-// 在写操作上直接 403（README §4、§8）。
+// 在写操作上直接 403（docs/server.md）。
 //
 // 参数：
 //   - next http.Handler：业务处理器。
@@ -245,7 +245,7 @@ func (h *handler) cors(next http.Handler) http.Handler {
 //   - http.Handler：包装后的处理器。
 //
 // 注意事项：只记录方法、路径、状态码与耗时，绝不记录 Authorization 或 token
-// （README §8）；包装器实现 Unwrap 以便 WebSocket 处理器仍能 Hijack 连接。
+// （docs/server.md）；包装器实现 Unwrap 以便 WebSocket 处理器仍能 Hijack 连接。
 func (h *handler) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := h.now()
@@ -286,7 +286,7 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-// health 是存活探针（README §5：响应不含信封，且无需鉴权）。
+// health 是存活探针（docs/server.md：响应不含信封，且无需鉴权）。
 func (h *handler) health(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, http.StatusOK, healthPayload{Status: "ok"})
 }
@@ -296,7 +296,7 @@ type healthPayload struct {
 	Status string `json:"status"`
 }
 
-// version 返回版本信息（README §10：无需鉴权）。
+// version 返回版本信息（docs/server.md：无需鉴权）。
 func (h *handler) version(w http.ResponseWriter, r *http.Request) {
 	h.writeData(w, api.Version{
 		Server:           ServerVersion,
@@ -305,7 +305,7 @@ func (h *handler) version(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// createSession 创建游客会话（README 5.1：无需鉴权）。
+// createSession 创建游客会话（docs/server.md：无需鉴权）。
 func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 	if h.sessions == nil {
 		h.writeError(w, api.NewError(api.CodeInternal, "服务器依赖未就绪"))
@@ -328,7 +328,7 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, api.NewError(api.CodeBadMessage, "玩家名必须是 1～24 个字符"))
 		return
 	}
-	// 日志只记 player_id，token 不落盘（README §8）。
+	// 日志只记 player_id，token 不落盘（docs/server.md）。
 	h.log.Debug("session created", zap.String("player_id", created.PlayerID))
 	h.writeData(w, api.Session{
 		PlayerID:  created.PlayerID,
@@ -338,7 +338,7 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// listRooms 返回房间列表（README §5：需鉴权）。
+// listRooms 返回房间列表（docs/server.md：需鉴权）。
 func (h *handler) listRooms(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	rooms := h.rooms.List()
 	if rooms == nil {
@@ -353,7 +353,7 @@ type roomsPayload struct {
 	Rooms []*api.Room `json:"rooms"`
 }
 
-// createRoom 创建房间（README 5.2：创建者成为房主并加入）。
+// createRoom 创建房间（docs/server.md：创建者成为房主并加入）。
 func (h *handler) createRoom(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	var body api.CreateRoomRequest
 	present, badErr := h.decodeJSON(w, r, &body)
@@ -399,7 +399,7 @@ func (h *handler) createRoom(w http.ResponseWriter, r *http.Request, sess sessio
 	h.writeData(w, created)
 }
 
-// normalizeRuleset 校验 ruleset 的形状（README 5.2：Server 只做字段级校验）。
+// normalizeRuleset 校验 ruleset 的形状（docs/server.md：Server 只做字段级校验）。
 //
 // 参数：
 //   - ruleset json.RawMessage：前端原样传来的 ruleset，可为空或 JSON null。
@@ -408,7 +408,7 @@ func (h *handler) createRoom(w http.ResponseWriter, r *http.Request, sess sessio
 //   - json.RawMessage：去空白后的原样字节；空或 null 时返回 nil（表示未指定，交给 Core 用默认值）。
 //   - *api.Error：不是 JSON 对象时返回 BAD_MESSAGE。
 //
-// 注意事项：字段取值（mode、能力开关……）的合法性由 Core 判定（README §1），本层
+// 注意事项：字段取值（mode、能力开关……）的合法性由 Core 判定（docs/server.md），本层
 // 只保证它是个对象，并原样转发给房间管理器，不做字段增删。
 func normalizeRuleset(ruleset json.RawMessage) (json.RawMessage, *api.Error) {
 	raw := bytes.TrimSpace(ruleset)
@@ -422,7 +422,7 @@ func normalizeRuleset(ruleset json.RawMessage) (json.RawMessage, *api.Error) {
 	return raw, nil
 }
 
-// roomDetail 返回房间快照（README §5）。
+// roomDetail 返回房间快照（docs/server.md）。
 func (h *handler) roomDetail(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	snapshot, apiErr := h.rooms.Snapshot(r.PathValue("room_id"))
 	if apiErr != nil {
@@ -432,7 +432,7 @@ func (h *handler) roomDetail(w http.ResponseWriter, r *http.Request, sess sessio
 	h.writeData(w, snapshot)
 }
 
-// joinRoom 加入房间（README §5）。
+// joinRoom 加入房间（docs/server.md）。
 func (h *handler) joinRoom(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	if badErr := h.decodeEmptyBody(w, r); badErr != nil {
 		h.writeError(w, badErr)
@@ -446,7 +446,7 @@ func (h *handler) joinRoom(w http.ResponseWriter, r *http.Request, sess session.
 	h.writeData(w, joined)
 }
 
-// leaveRoom 离开房间（README §5）。
+// leaveRoom 离开房间（docs/server.md）。
 func (h *handler) leaveRoom(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	if badErr := h.decodeEmptyBody(w, r); badErr != nil {
 		h.writeError(w, badErr)
@@ -460,8 +460,8 @@ func (h *handler) leaveRoom(w http.ResponseWriter, r *http.Request, sess session
 	h.writeData(w, left)
 }
 
-// startRoom 开始对局（README §5：仅房主；房主判定在房间管理器里，错误码 NOT_HOST）。
-// readyRoom 处理 POST /api/v1/rooms/{room_id}/ready（README 5.2）。
+// startRoom 开始对局（docs/server.md：仅房主；房主判定在房间管理器里，错误码 NOT_HOST）。
+// readyRoom 处理 POST /api/v1/rooms/{room_id}/ready（docs/server.md）。
 //
 // 请求体：{"ready": true}；准备是玩家对自己席位的设置，房主开局要求全员已准备。
 func (h *handler) readyRoom(w http.ResponseWriter, r *http.Request, sess session.Session) {
@@ -520,7 +520,7 @@ func (h *handler) startRoom(w http.ResponseWriter, r *http.Request, sess session
 	h.writeData(w, started)
 }
 
-// roomState 返回全量状态与本人可见的增量事件（README 5.4）。
+// roomState 返回全量状态与本人可见的增量事件（docs/server.md）。
 func (h *handler) roomState(w http.ResponseWriter, r *http.Request, sess session.Session) {
 	sinceSeq, badErr := parseSinceSeq(r)
 	if badErr != nil {
@@ -535,7 +535,7 @@ func (h *handler) roomState(w http.ResponseWriter, r *http.Request, sess session
 	h.writeData(w, state)
 }
 
-// parseSinceSeq 解析 since_seq 查询参数（README 5.4）。
+// parseSinceSeq 解析 since_seq 查询参数（docs/server.md）。
 //
 // 参数：
 //   - r *http.Request：请求。
@@ -564,7 +564,7 @@ func parseSinceSeq(r *http.Request) (*int64, *api.Error) {
 	return &seq, nil
 }
 
-// methodNotAllowed 是已知路径上方法不匹配时的兜底（README §4：错误一律走信封）。
+// methodNotAllowed 是已知路径上方法不匹配时的兜底（docs/server.md：错误一律走信封）。
 //
 // 注意事项：错误体沿用 BAD_MESSAGE，但状态码必须是 405，因此不走 writeError 的映射。
 func (h *handler) methodNotAllowed(w http.ResponseWriter, r *http.Request) {
@@ -602,7 +602,7 @@ func (h *handler) ready() *api.Error {
 //   - *api.Error：超限、字段未知或 JSON 语法错误时为 BAD_MESSAGE，否则 nil。
 //
 // 注意事项：开启 DisallowUnknownFields——多余字段一律报错，避免前端以为传了
-// player_id 之类的字段会生效（README §8）；请求体只允许一个 JSON 值。
+// player_id 之类的字段会生效（docs/server.md）；请求体只允许一个 JSON 值。
 func (h *handler) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (bool, *api.Error) {
 	if r.Body == nil {
 		return false, nil
@@ -626,25 +626,25 @@ func (h *handler) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (b
 	return true, nil
 }
 
-// decodeEmptyBody 校验「没有请求体」的接口（README §5：join / leave / start 无请求体）。
+// decodeEmptyBody 校验「没有请求体」的接口（docs/server.md：join / leave / start 无请求体）。
 //
 // 返回值：
 //   - *api.Error：请求体不是空、也不是空对象时为 BAD_MESSAGE，否则 nil。
 //
-// 注意事项：显式拒绝任何未知字段，避免前端误以为能借请求体覆盖身份（README §8）。
+// 注意事项：显式拒绝任何未知字段，避免前端误以为能借请求体覆盖身份（docs/server.md）。
 func (h *handler) decodeEmptyBody(w http.ResponseWriter, r *http.Request) *api.Error {
 	_, badErr := h.decodeJSON(w, r, &struct{}{})
 	return badErr
 }
 
-// writeData 写成功响应（README 4.2）。
+// writeData 写成功响应（docs/server.md）。
 func (h *handler) writeData(w http.ResponseWriter, data any) {
 	h.writeJSON(w, http.StatusOK, api.Envelope{OK: true, Data: data})
 }
 
-// writeError 按错误码对应的 HTTP 状态写失败响应（README 4.2、9.1）。
+// writeError 按错误码对应的 HTTP 状态写失败响应（docs/server.md）。
 //
-// 注意事项：INTERNAL 的原因只进日志、不返回给前端（README §9.1「不透传细节」）；
+// 注意事项：INTERNAL 的原因只进日志、不返回给前端（docs/server.md「不透传细节」）；
 // 其余错误码的 message 原样透传。
 func (h *handler) writeError(w http.ResponseWriter, apiErr *api.Error) {
 	if apiErr == nil {
@@ -676,7 +676,7 @@ func (h *handler) writeJSON(w http.ResponseWriter, status int, payload any) {
 //   - bool：头缺失、不是 Bearer 或 token 为空时为 false。
 //
 // 注意事项：scheme 大小写不敏感（RFC 7235）；token 只在本函数与 session.Store 之间
-// 流转，绝不写入日志或响应（README §8）。
+// 流转，绝不写入日志或响应（docs/server.md）。
 func bearerToken(r *http.Request) (string, bool) {
 	const prefix = "bearer "
 	raw := strings.TrimSpace(r.Header.Get("Authorization"))

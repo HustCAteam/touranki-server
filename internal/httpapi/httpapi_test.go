@@ -494,7 +494,7 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("name = %q，期望去掉首尾空白后的 妖梦", created.Name)
 	}
 	if created.ExpiresAt != nil {
-		t.Fatalf("expires_at = %v，v1 游客 token 应为 null（README §8）", created.ExpiresAt)
+		t.Fatalf("expires_at = %v，v1 游客 token 应为 null（docs/server.md）", created.ExpiresAt)
 	}
 	if !strings.Contains(string(res.body), `"expires_at":null`) {
 		t.Fatalf("响应应显式包含 expires_at:null：%s", res.body)
@@ -733,7 +733,7 @@ func TestRoomDetailJoinLeaveStart(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
-			// 空对象体也接受（README §5 里这些接口没有请求体）。
+			// 空对象体也接受（docs/server.md 里这些接口没有请求体）。
 			res := env.do(http.MethodPost, "/api/v1/rooms/r-1a2b/"+tc.action, reqOpts{token: env.player.Token, body: `{}`})
 			res.requireStatus(t, http.StatusOK)
 			call := tc.calls(env.rooms, t)

@@ -7,7 +7,7 @@ import (
 	"touranki-server/internal/api"
 )
 
-// messagesFor 返回收件人 playerID 因本次 Core 结果应收到的消息（README §7）。
+// messagesFor 返回收件人 playerID 因本次 Core 结果应收到的消息（docs/server.md）。
 //
 // 参数：
 //   - o outcome：一次 Core 调用的结果摘要。
@@ -19,10 +19,10 @@ import (
 // 注意事项：这是全项目唯一决定「一条 Core 响应被切成几份」的函数。它只从
 // o.views / o.pending / o.events 里挑选收件人自己的部分：
 //   - state：公开状态对所有人相同；private 只取 views[playerID]；pending 只在该
-//     收件人就是 pending.player 时给出（README §7）。
+//     收件人就是 pending.player 时给出（docs/server.md）。
 //   - events：随 state 一起发送；public 事件广播，private 事件只在 to 含收件人时给出。
 //
-// Core 的广播响应本身包含每个玩家的私牌，因此绝不能整包转发（README §7 V-4）。
+// Core 的广播响应本身包含每个玩家的私牌，因此绝不能整包转发（docs/server.md V-4）。
 func messagesFor(o outcome, playerID string) []api.ServerMessage {
 	if !o.ok {
 		return nil

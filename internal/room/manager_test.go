@@ -178,7 +178,7 @@ func (f *fixture) roleCards(t *testing.T, mark int) map[string]string {
 			if delivered.message.Type != api.MsgState {
 				continue
 			}
-			// private 就是 Core 视图里的 private 部分（README 6.3）。
+			// private 就是 Core 视图里的 private 部分（docs/server.md）。
 			var view struct {
 				RoleCard struct {
 					ID string `json:"id"`
@@ -195,7 +195,7 @@ func (f *fixture) roleCards(t *testing.T, mark int) map[string]string {
 	return dealt
 }
 
-// TestStartKeepsRoleCardsPrivate 断言开局发牌时，每个人的角色卡只发给他本人（README §7）。
+// TestStartKeepsRoleCardsPrivate 断言开局发牌时，每个人的角色卡只发给他本人（docs/server.md）。
 func TestStartKeepsRoleCardsPrivate(t *testing.T) {
 	f := newFixture(t, 3, `{"mode":"basic"}`)
 	mark := f.sink.window()

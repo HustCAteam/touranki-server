@@ -1,7 +1,7 @@
-// Package api 定义 Server 对前端的线上协议（README 第 4–6、9 节）。
+// Package api 定义 Server 对前端的线上协议（docs/server.md）。
 //
 // 注意事项：本包只描述「前端可见」的字段。Core 真值、他人视图、命莲寺弃牌堆内容
-// 一律不进入这些 DTO（README §7）。
+// 一律不进入这些 DTO（docs/server.md）。
 package api
 
 import (
@@ -9,22 +9,22 @@ import (
 	"time"
 )
 
-// FrontendProtocol 是本包所定义协议的版本号（README §10）。
+// FrontendProtocol 是本包所定义协议的版本号（docs/server.md）。
 //
-// 注意事项：破坏性变更时 +1，并在 README 的变更记录中登记。
+// 注意事项：破坏性变更时 +1，并在 docs/server.md 中记录兼容性变化。
 const FrontendProtocol = 1
 
-// CoreProtocol 是 Core 的 protocol 字段取值（Core README §3）。
+// CoreProtocol 是 Core 的 protocol 字段取值（../touranki-core/docs/engine.md）。
 const CoreProtocol = 1
 
-// 房间阶段（README 5.3）。
+// 房间阶段（docs/server.md）。
 const (
 	PhaseWaiting  = "waiting"
 	PhaseRunning  = "running"
 	PhaseFinished = "finished"
 )
 
-// Server 自有错误码（README §9.1）。
+// Server 自有错误码（docs/server.md）。
 const (
 	CodeBadMessage              = "BAD_MESSAGE"
 	CodeUnauthorized            = "UNAUTHORIZED"
@@ -41,7 +41,7 @@ const (
 	CodeInternal                = "INTERNAL"
 )
 
-// Error 是失败响应体（README 4.2）。
+// Error 是失败响应体（docs/server.md）。
 type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -59,7 +59,7 @@ func NewError(code, message string) *Error {
 // Error 实现 error 接口。
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
 
-// HTTPStatus 返回该错误码对应的 HTTP 状态码（README §9.1）。
+// HTTPStatus 返回该错误码对应的 HTTP 状态码（docs/server.md）。
 func (e *Error) HTTPStatus() int {
 	switch e.Code {
 	case CodeUnauthorized:
@@ -81,14 +81,14 @@ func (e *Error) HTTPStatus() int {
 	}
 }
 
-// Envelope 是 HTTP 响应信封（README 4.2）：成功 {ok:true,data}，失败 {ok:false,error}。
+// Envelope 是 HTTP 响应信封（docs/server.md）：成功 {ok:true,data}，失败 {ok:false,error}。
 type Envelope struct {
 	OK    bool   `json:"ok"`
 	Data  any    `json:"data,omitempty"`
 	Error *Error `json:"error,omitempty"`
 }
 
-// RoomPlayer 是房间内的成员快照（README 5.3）。
+// RoomPlayer 是房间内的成员快照（docs/server.md）。
 type RoomPlayer struct {
 	PlayerID string `json:"player_id"`
 	Name     string `json:"name"`
@@ -110,9 +110,9 @@ type RoomResult struct {
 	At       time.Time `json:"at"`                 // 结论产生时刻
 }
 
-// Room 是房间快照（README 5.3）。
+// Room 是房间快照（docs/server.md）。
 //
-// 注意事项：Ruleset 原样透传 Core 的 ruleset 对象（README §7：Server 不做字段级以外的加工）。
+// 注意事项：Ruleset 原样透传 Core 的 ruleset 对象（docs/server.md：Server 不做字段级以外的加工）。
 type Room struct {
 	RoomID       string          `json:"room_id"`
 	Name         string          `json:"name"`
@@ -134,7 +134,7 @@ type Room struct {
 	Result *RoomResult `json:"result,omitempty"`
 }
 
-// Session 是创建会话的响应体（README 5.1）。
+// Session 是创建会话的响应体（docs/server.md）。
 type Session struct {
 	PlayerID  string     `json:"player_id"`
 	Token     string     `json:"token"`
@@ -142,14 +142,14 @@ type Session struct {
 	ExpiresAt *time.Time `json:"expires_at"`
 }
 
-// Version 是 GET /api/v1/version 的响应体（README §10）。
+// Version 是 GET /api/v1/version 的响应体（docs/server.md）。
 type Version struct {
 	Server           string `json:"server"`
 	FrontendProtocol int    `json:"frontend_protocol"`
 	CoreProtocol     int    `json:"core_protocol"`
 }
 
-// CreateRoomRequest 是 POST /api/v1/rooms 的请求体（README 5.2）。
+// CreateRoomRequest 是 POST /api/v1/rooms 的请求体（docs/server.md）。
 type CreateRoomRequest struct {
 	Name       string          `json:"name"`
 	MaxPlayers *int            `json:"max_players"`
@@ -158,9 +158,9 @@ type CreateRoomRequest struct {
 	Seed       *int64          `json:"seed"`
 }
 
-// RoomState 是 GET /api/v1/rooms/{id}/state 的响应体（README 5.4）。
+// RoomState 是 GET /api/v1/rooms/{id}/state 的响应体（docs/server.md）。
 //
-// 注意事项：Events 仅在请求带 since_seq 时出现（README 5.4：不传时只返回全量状态）。
+// 注意事项：Events 仅在请求带 since_seq 时出现（docs/server.md：不传时只返回全量状态）。
 type RoomState struct {
 	Room    *Room           `json:"room"`
 	Seq     int64           `json:"seq"`
@@ -169,13 +169,13 @@ type RoomState struct {
 	Pending json.RawMessage `json:"pending"`
 	Events  json.RawMessage `json:"events,omitempty"`
 	// LegalActions 是该收件人此刻可以提交的全部 action（Core 按收件人枚举，前端原样回发）；
-	// 空数组表示此刻只能等待（README 5.4）。
+	// 空数组表示此刻只能等待（docs/server.md）。
 	LegalActions json.RawMessage `json:"legal_actions,omitempty"`
 	// WaitingFor 是当前 pending 询问的归属玩家；没有询问时为空（省略）。
 	WaitingFor string `json:"waiting_for,omitempty"`
 }
 
-// ClientMessage 是客户端 → 服务端的 WebSocket 消息（README 6.3）。
+// ClientMessage 是客户端 → 服务端的 WebSocket 消息（docs/server.md）。
 type ClientMessage struct {
 	Type      string          `json:"type"`
 	Token     string          `json:"token,omitempty"`
@@ -185,7 +185,7 @@ type ClientMessage struct {
 	TS        json.RawMessage `json:"ts,omitempty"`
 }
 
-// ServerMessage 是服务端 → 客户端的 WebSocket 消息（README 6.3）。
+// ServerMessage 是服务端 → 客户端的 WebSocket 消息（docs/server.md）。
 //
 // 注意事项：结构上不包含 token 字段，避免任何回显凭据的路径。
 type ServerMessage struct {
@@ -204,7 +204,7 @@ type ServerMessage struct {
 	Private json.RawMessage `json:"private"`
 	Pending json.RawMessage `json:"pending"`
 	// LegalActions 是该收件人此刻可以提交的全部 action（Core 按收件人枚举，前端原样回发）；
-	// 空数组表示此刻只能等待（README 6.3）。
+	// 空数组表示此刻只能等待（docs/server.md）。
 	LegalActions json.RawMessage `json:"legal_actions,omitempty"`
 	// WaitingFor 是当前 pending 询问的归属玩家；没有询问时为空（省略）。
 	WaitingFor string `json:"waiting_for,omitempty"`
@@ -221,7 +221,7 @@ type ServerMessage struct {
 	TS json.RawMessage `json:"ts,omitempty"`
 }
 
-// 服务端 → 客户端的消息类型（README 6.3）。
+// 服务端 → 客户端的消息类型（docs/server.md）。
 const (
 	MsgWelcome  = "welcome"
 	MsgRoom     = "room"
@@ -232,7 +232,7 @@ const (
 	MsgError    = "error"
 )
 
-// 客户端 → 服务端的消息类型（README 6.3）。
+// 客户端 → 服务端的消息类型（docs/server.md）。
 const (
 	MsgAuth   = "auth"
 	MsgAction = "action"
@@ -240,7 +240,7 @@ const (
 	MsgPing   = "ping"
 )
 
-// WebSocket 关闭码（README 6.6）。
+// WebSocket 关闭码（docs/server.md）。
 const (
 	CloseUnauthorized  = 4001
 	CloseBadMessage    = 4002

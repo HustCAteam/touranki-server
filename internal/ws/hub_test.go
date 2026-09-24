@@ -94,7 +94,7 @@ func (f *fakeRooms) PresenceChanged(playerID string) {
 	if hub == nil || snapshot == nil {
 		return
 	}
-	// 在线状态变化后，房间快照广播给房间内所有成员（README 5.3 的 online 字段）。
+	// 在线状态变化后，房间快照广播给房间内所有成员（docs/server.md 的 online 字段）。
 	for _, member := range members {
 		hub.Deliver(member, api.ServerMessage{Type: api.MsgRoom, Room: snapshot})
 	}
@@ -346,7 +346,7 @@ func TestUnauthenticatedConnectionIsRejected(t *testing.T) {
 		client.expectClosed(t, api.CloseUnauthorized)
 	})
 
-	// 未完成鉴权的连接不得改动在线状态（README §8：token 即身份）。
+	// 未完成鉴权的连接不得改动在线状态（docs/server.md：token 即身份）。
 	if h.sessions.IsOnline(sess.PlayerID) {
 		t.Fatal("未完成鉴权的连接不得把玩家置为在线")
 	}
@@ -414,7 +414,7 @@ func TestNewConnectionSupersedesOldOne(t *testing.T) {
 	second := h.authenticate(t, sess.Token)
 	second.expect(t, api.MsgWelcome)
 
-	// 旧连接被 4002 关闭（README 6.2：一位玩家同时只保留一条实时连接）。
+	// 旧连接被 4002 关闭（docs/server.md：一位玩家同时只保留一条实时连接）。
 	first.expectClosed(t, api.CloseBadMessage)
 
 	if !h.sessions.IsOnline(sess.PlayerID) {
@@ -478,7 +478,7 @@ func TestHeartbeatTimeoutClosesConnection(t *testing.T) {
 	client := h.authenticate(t, sess.Token)
 	client.expect(t, api.MsgWelcome)
 
-	// 之后不再发任何消息：库自动回的 pong 不算客户端消息，不刷新心跳（README 6.6）。
+	// 之后不再发任何消息：库自动回的 pong 不算客户端消息，不刷新心跳（docs/server.md）。
 	client.expectClosed(t, api.CloseHeartbeatMiss)
 }
 
@@ -515,14 +515,14 @@ func TestAuthSubscribesToCurrentRoom(t *testing.T) {
 	if string(state.msg.Private) != `{"role_card":"reimu"}` {
 		t.Fatalf("state.private = %s", state.msg.Private)
 	}
-	// README 6.3：补发的 state 消息必须原样带上按收件人算的合法动作与询问归属。
+	// docs/server.md：补发的 state 消息必须原样带上按收件人算的合法动作与询问归属。
 	if string(state.msg.LegalActions) != `[{"type":"move","mode":"dice"}]` {
 		t.Fatalf("state.legal_actions = %s", state.msg.LegalActions)
 	}
 	if state.msg.WaitingFor != "p-2" {
 		t.Fatalf("state.waiting_for = %q, want p-2", state.msg.WaitingFor)
 	}
-	// README 6.3：state 消息只带 seq/state/private/pending，房间快照由 room 消息负责。
+	// docs/server.md：state 消息只带 seq/state/private/pending，房间快照由 room 消息负责。
 	if state.msg.Room != nil {
 		t.Fatal("state 消息不应携带 room 快照")
 	}
@@ -790,6 +790,6 @@ func TestSyncSendsStateAndEventsToRequesterOnly(t *testing.T) {
 	if !strings.Contains(string(events.raw), `"seq":11`) {
 		t.Fatalf("sync 应补发增量事件，实际: %s", events.raw)
 	}
-	// README §7：补齐只发给请求者。
+	// docs/server.md：补齐只发给请求者。
 	guestClient.expectSilence(t, 150*time.Millisecond)
 }

@@ -16,7 +16,7 @@ import (
 	"touranki-server/internal/session"
 )
 
-// 本文件覆盖 README 5.4 / 6.3 新增的 legal_actions 与 waiting_for：
+// 本文件覆盖 docs/server.md 新增的 legal_actions 与 waiting_for：
 // 两个字段都必须在 state 消息与状态查询里出现，且 legal_actions 必须**按收件人**算
 // （询问归属者能回应、其他人只能等待），绝不能给全房间复用同一份列表。
 

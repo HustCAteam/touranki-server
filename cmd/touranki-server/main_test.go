@@ -21,7 +21,7 @@ import (
 )
 
 // 本文件是端到端验收：真 HTTP + 真 WebSocket + 真 Core，走完「开会话 → 建房 → 开局 →
-// 行动 → 断线补齐」，并逐步断言隐藏信息只到本人（README §7）。
+// 行动 → 断线补齐」，并逐步断言隐藏信息只到本人（docs/server.md）。
 
 const e2eTimeout = 15 * time.Second
 

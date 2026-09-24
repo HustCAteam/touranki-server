@@ -1,7 +1,7 @@
-// Package room 实现房间生命周期与「按收件人分发」的权威逻辑（README §1、§7）。
+// Package room 实现房间生命周期与「按收件人分发」的权威逻辑（docs/server.md）。
 //
 // 注意事项：本包是 Server 里唯一知道「谁在对局里、这份数据该给谁」的地方。
-// 它不做任何规则判断 —— 合法性、时机、射程、胜负全部由 Core 判定（README §1）。
+// 它不做任何规则判断 —— 合法性、时机、射程、胜负全部由 Core 判定（docs/server.md）。
 package room
 
 import (
@@ -23,7 +23,7 @@ import (
 // 兜底路径（Core 是进程内库，它崩就是 Server 崩）。生产路径传 *tourankicore.Core。
 type coreEngine interface {
 	Handle(ctx context.Context, req []byte) ([]byte, error)
-	// LegalActions 返回某玩家此刻可以合法提交的全部 action（Core README 4.10）。
+	// LegalActions 返回某玩家此刻可以合法提交的全部 action（../touranki-core/docs/engine.md）。
 	//
 	// 注意事项：它是 Server「不复制规则」的抓手 —— 前端只按这份列表提供操作，
 	// 因此这里按收件人逐个调用，不做跨玩家合并。
@@ -35,7 +35,7 @@ type coreEngine interface {
 // 注意事项：不能下发 JSON null —— 前端要区分「空列表」与「字段缺失」。
 var legalActionsEmpty = json.RawMessage(`[]`)
 
-// coreBridge 是 Server 调用 Core 的唯一入口（README §2）。
+// coreBridge 是 Server 调用 Core 的唯一入口（docs/server.md）。
 //
 // 注意事项：Server 只允许 import Core 根包 tourankicore，不得 import
 // touranki-core/internal/...；因此这里只使用 Handle 的字节进 / 字节出契约。
@@ -44,9 +44,9 @@ type coreBridge struct {
 	logger *zap.Logger
 }
 
-// coreRequest 是发给 Core 的请求信封（Core README 4.1）。
+// coreRequest 是发给 Core 的请求信封（../touranki-core/docs/engine.md）。
 //
-// 注意事项：Protocol / GameID / From 由 Server 注入，永不采信前端（README §2、§8）。
+// 注意事项：Protocol / GameID / From 由 Server 注入，永不采信前端（docs/server.md）。
 type coreRequest struct {
 	Protocol  int             `json:"protocol"`
 	RequestID string          `json:"request_id"`
@@ -60,7 +60,7 @@ type coreError struct {
 	Message string `json:"message"`
 }
 
-// coreResponse 是 Core 响应信封中 Server 需要理解的部分（Core README 5.1）。
+// coreResponse 是 Core 响应信封中 Server 需要理解的部分（../touranki-core/docs/engine.md）。
 //
 // 注意事项：State / Views / Pending / Events 保持原始 JSON，避免二次编码造成
 // 与 Core 协议漂移。
@@ -75,10 +75,10 @@ type coreResponse struct {
 	Events    []json.RawMessage   `json:"events"`
 }
 
-// coreView 是 Core 的「一名玩家的自包含视图」（Core README 5.3）。
+// coreView 是 Core 的「一名玩家的自包含视图」（../touranki-core/docs/engine.md）。
 //
 // 注意事项：对外协议里的 private 是这里的 Private 部分，而不是整个视图对象；
-// Public 与顶层 state 相同，因此 Server 不需要转发它（README 5.2）。
+// Public 与顶层 state 相同，因此 Server 不需要转发它（docs/server.md）。
 type coreView struct {
 	Public  json.RawMessage `json:"public"`
 	Private json.RawMessage `json:"private"`
@@ -104,7 +104,7 @@ type outcome struct {
 	round      int
 }
 
-// coreEvent 保留事件原文，只解析分发所需的可见性字段（README §7）。
+// coreEvent 保留事件原文，只解析分发所需的可见性字段（docs/server.md）。
 type coreEvent struct {
 	seq        int64
 	visibility string

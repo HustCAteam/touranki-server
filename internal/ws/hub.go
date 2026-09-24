@@ -1,6 +1,6 @@
-// Package ws 实现前端的实时通道（README §6）：握手、鉴权、心跳、消息编解码与推送投放。
+// Package ws 实现前端的实时通道（docs/server.md）：握手、鉴权、心跳、消息编解码与推送投放。
 //
-// 注意事项：本包只管「连接层」。房间与对局状态属于 room 包，README §7 的可见性规则由
+// 注意事项：本包只管「连接层」。房间与对局状态属于 room 包，docs/server.md 的可见性规则由
 // 房间管理器按收件人调用 Sink（即 Hub.Deliver）实现——本包不解释 action 的语义、不改
 // 变任何游戏状态、也不做「整体广播 Core 响应」。
 package ws
@@ -22,7 +22,7 @@ import (
 	"touranki-server/internal/session"
 )
 
-// 实时通道的默认参数（README 6.1、6.6）。
+// 实时通道的默认参数（docs/server.md）。
 const (
 	// DefaultAuthTimeout 是握手后完成 auth 的时限。
 	DefaultAuthTimeout = 5 * time.Second
@@ -34,13 +34,13 @@ const (
 
 // outboundQueueSize 是单条连接的出站队列长度。
 //
-// 注意事项：队列有界是硬要求——一个慢客户端不得拖住整个房间（README §7）。
+// 注意事项：队列有界是硬要求——一个慢客户端不得拖住整个房间（docs/server.md）。
 const outboundQueueSize = 64
 
 // maxMessageBytes 是单条客户端消息的大小上限。
 //
 // 注意事项：超限时由 coder/websocket 直接断开连接（关闭码 1009），以避免读入无界内存；
-// 本包自己决定的关闭码只有 4001 / 4002 / 4008（README 6.6）。
+// 本包自己决定的关闭码只有 4001 / 4002 / 4008（docs/server.md）。
 const maxMessageBytes = 1 << 20
 
 // Rooms 是本包消费的房间管理器能力（room.Manager 满足它）。
@@ -48,9 +48,9 @@ const maxMessageBytes = 1 << 20
 // 注意事项：接口在本包内声明是为了避免包间循环依赖（room 依赖 Sink，Hub 依赖 Rooms），
 // 签名必须与 room.Manager 保持一致。协议失败一律以 *api.Error 返回，而不是裸 error。
 type Rooms interface {
-	// State 返回某玩家可见的房间状态与增量事件（README 5.4）。
+	// State 返回某玩家可见的房间状态与增量事件（docs/server.md）。
 	State(roomID, playerID string, sinceSeq *int64) (*api.RoomState, *api.Error)
-	// Action 转发一次对局操作；response / state / events 由房间管理器自己推送（README §7）。
+	// Action 转发一次对局操作；response / state / events 由房间管理器自己推送（docs/server.md）。
 	Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage) *api.Error
 	// RoomOf 返回玩家当前所在的房间。
 	RoomOf(playerID string) (string, bool)
@@ -70,9 +70,9 @@ type Sink interface {
 //
 // 注意事项：时间与超时都可注入，便于测试；零值超时会回落到上面的默认值。
 type Deps struct {
-	// Config 提供 WebSocket 握手的来源白名单（README §11）。
+	// Config 提供 WebSocket 握手的来源白名单（docs/server.md）。
 	Config config.Config
-	// Sessions 是游客会话表，token 即身份（README §8）。
+	// Sessions 是游客会话表，token 即身份（docs/server.md）。
 	Sessions *session.Store
 	// Rooms 是房间管理器；为 nil 时所有连接都按「不在房间内」处理。
 	Rooms Rooms
@@ -150,14 +150,14 @@ func NewHub(deps Deps) *Hub {
 	return h
 }
 
-// ServeHTTP 处理 /api/v1/ws 的握手与整条连接的生命周期（README §6）。
+// ServeHTTP 处理 /api/v1/ws 的握手与整条连接的生命周期（docs/server.md）。
 //
 // 参数：
 //   - w http.ResponseWriter：握手响应；升级成功后由 WebSocket 独占。
 //   - r *http.Request：握手请求，只读取 Origin / Host。
 //
 // 注意事项：来源不在白名单时在升级前拒绝（403）；鉴权失败 / 超时以 4001 关闭。浏览器
-// 的 WebSocket API 无法自定义请求头，因此 token 不走 Authorization（README 6.1）。
+// 的 WebSocket API 无法自定义请求头，因此 token 不走 Authorization（docs/server.md）。
 func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 本包挂在 /api/v1/ws 上（不按方法注册），因此非 GET 一律拒绝。
 	if r.Method != http.MethodGet {
@@ -208,7 +208,7 @@ func (h *Hub) Deliver(playerID string, msg api.ServerMessage) {
 	target.send(msg)
 }
 
-// authenticate 读取握手后的首条消息完成鉴权（README 6.1、6.2）。
+// authenticate 读取握手后的首条消息完成鉴权（docs/server.md）。
 //
 // 参数：
 //   - wsConn *websocket.Conn：已升级、尚未鉴权的连接。
@@ -251,7 +251,7 @@ func (h *Hub) authenticate(wsConn *websocket.Conn) (session.Session, bool) {
 	}
 	sess, found := h.sessions.Get(msg.Token)
 	if !found {
-		// 只记事件，不记 token 本身（README §8）。
+		// 只记事件，不记 token 本身（docs/server.md）。
 		h.logger.Debug("令牌无效")
 		return unauthorized("令牌无效")
 	}
@@ -262,7 +262,7 @@ func (h *Hub) authenticate(wsConn *websocket.Conn) (session.Session, bool) {
 	return sess, true
 }
 
-// writeForbidden 在升级前拒绝来源不合法的握手（README §9.1 的 HTTP 错误信封）。
+// writeForbidden 在升级前拒绝来源不合法的握手（docs/server.md 的 HTTP 错误信封）。
 func (h *Hub) writeForbidden(w http.ResponseWriter) {
 	body, err := json.Marshal(api.Envelope{OK: false, Error: api.NewError(api.CodeForbidden, "来源不被允许")})
 	if err != nil {
@@ -333,7 +333,7 @@ func (h *Hub) isStopped() bool {
 
 // writeUnavailable 拒绝停机期间到来的握手。
 //
-// 注意事项：README §9.1 没有「服务不可用」专用错误码，这里用 INTERNAL 的错误码配上
+// 注意事项：docs/server.md 没有「服务不可用」专用错误码，这里用 INTERNAL 的错误码配上
 // 503 状态码（停机属于服务端状态，不是客户端消息不合法）。
 func (h *Hub) writeUnavailable(w http.ResponseWriter) {
 	body, err := json.Marshal(api.Envelope{OK: false, Error: api.NewError(api.CodeInternal, "服务正在停机")})
@@ -430,7 +430,7 @@ func (c *conn) serve() {
 		return
 	}
 
-	// README 6.2：鉴权成功后先发 welcome。
+	// docs/server.md：鉴权成功后先发 welcome。
 	now := c.hub.now().UTC().Truncate(time.Second)
 	c.send(api.ServerMessage{
 		Type:             api.MsgWelcome,
@@ -440,7 +440,7 @@ func (c *conn) serve() {
 		ServerTime:       &now,
 	})
 
-	// README 6.2：已在房间内的玩家自动订阅该房间——先让房间管理器广播最新快照
+	// docs/server.md：已在房间内的玩家自动订阅该房间——先让房间管理器广播最新快照
 	// （本次连接的 online 已为 true），再单独补发一份自己的 state。
 	if roomID, ok := c.hub.roomOf(c.playerID); ok {
 		c.hub.rooms.PresenceChanged(c.playerID)
@@ -464,7 +464,7 @@ func (c *conn) serve() {
 	}
 }
 
-// register 把连接登记为玩家的当前连接，并顶掉旧连接（README 6.2）。
+// register 把连接登记为玩家的当前连接，并顶掉旧连接（docs/server.md）。
 //
 // 返回值：
 //   - bool：false 表示服务正在停机，连接已被要求以 1001 关闭。
@@ -529,7 +529,7 @@ func (h *Hub) roomOf(playerID string) (string, bool) {
 // handleMessage 处理一条已鉴权的客户端消息。
 //
 // 返回值：
-//   - bool：false 表示连接应当关闭（已按 README 6.6 设置关闭码）。
+//   - bool：false 表示连接应当关闭（已按 docs/server.md 设置关闭码）。
 func (h *Hub) handleMessage(c *conn, data []byte) bool {
 	var msg api.ClientMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
@@ -537,7 +537,7 @@ func (h *Hub) handleMessage(c *conn, data []byte) bool {
 		c.terminate(api.CloseBadMessage, "消息不是合法的 JSON")
 		return false
 	}
-	// 日志只带 player_id 与消息类型，绝不含 token（README §8）。
+	// 日志只带 player_id 与消息类型，绝不含 token（docs/server.md）。
 	h.logger.Debug("收到客户端消息", zap.String("player_id", c.playerID), zap.String("msg_type", msg.Type))
 
 	switch msg.Type {
@@ -546,7 +546,7 @@ func (h *Hub) handleMessage(c *conn, data []byte) bool {
 	case api.MsgSync:
 		h.handleSync(c, msg)
 	case api.MsgPing:
-		// README 6.3：pong 原样回显 ts。
+		// docs/server.md：pong 原样回显 ts。
 		c.send(api.ServerMessage{Type: api.MsgPong, TS: msg.TS})
 	default:
 		h.logger.Debug("未知的消息类型", zap.String("player_id", c.playerID), zap.String("msg_type", msg.Type))
@@ -556,7 +556,7 @@ func (h *Hub) handleMessage(c *conn, data []byte) bool {
 	return true
 }
 
-// handleAction 把一次对局操作转交给房间管理器（README 6.4）。
+// handleAction 把一次对局操作转交给房间管理器（docs/server.md）。
 //
 // 注意事项：response / state / events 都由房间管理器按可见性经 Sink 推送，本函数不再
 // 补发 response（否则客户端会收到两条应答）。只有「不在房间内」这种管理器无法应答的
@@ -572,7 +572,7 @@ func (h *Hub) handleAction(c *conn, msg api.ClientMessage) {
 	}
 }
 
-// handleSync 处理断线补齐（README 6.5）：state 与遗漏的 events 只发给请求者。
+// handleSync 处理断线补齐（docs/server.md）：state 与遗漏的 events 只发给请求者。
 func (h *Hub) handleSync(c *conn, msg api.ClientMessage) {
 	roomID, ok := h.roomOf(c.playerID)
 	if !ok {
@@ -582,10 +582,10 @@ func (h *Hub) handleSync(c *conn, msg api.ClientMessage) {
 	h.sendState(c, roomID, msg.SinceSeq)
 }
 
-// sendState 向单条连接补发一份房间状态（README 6.2 / 5.4）。
+// sendState 向单条连接补发一份房间状态（docs/server.md）。
 //
 // 参数：
-//   - c *conn：收件连接，只发给它自己（README §7）。
+//   - c *conn：收件连接，只发给它自己（docs/server.md）。
 //   - roomID string：房间 id。
 //   - sinceSeq *int64：增量起点；为 nil 时只补全量状态、不发 events。
 func (h *Hub) sendState(c *conn, roomID string, sinceSeq *int64) {
@@ -702,7 +702,7 @@ func (c *conn) closeTransport() {
 // heartbeatLoop 负责心跳：空闲时主动发 WS ping，超过时限未收到任何消息则关闭连接。
 //
 // 注意事项：ping 只是给中间设备（如 nginx 的 60s 空闲超时）看的，不刷新心跳计时——
-// 否则一个只会回 pong 的客户端永远不会超时（README 6.6）。
+// 否则一个只会回 pong 的客户端永远不会超时（docs/server.md）。
 func (c *conn) heartbeatLoop() {
 	defer close(c.heartbeatDone)
 
@@ -744,7 +744,7 @@ func (c *conn) terminate(code int, reason string) {
 	})
 }
 
-// errorMessage 构造一条连接级错误消息（README 6.3）。
+// errorMessage 构造一条连接级错误消息（docs/server.md）。
 func errorMessage(code, message, requestID string) api.ServerMessage {
 	return api.ServerMessage{Type: api.MsgError, Error: api.NewError(code, message), RequestID: requestID}
 }

@@ -1,4 +1,4 @@
-// Package session 管理游客会话（README §8）。
+// Package session 管理游客会话（docs/server.md）。
 //
 // 注意事项：token 即身份。它不得出现在 URL、日志正文或任何响应体中（创建会话的
 // 响应除外）。
@@ -21,7 +21,7 @@ var ErrInvalidName = errors.New("session: name must be 1..24 characters after tr
 
 // Session 是一次游客会话。
 //
-// 注意事项：v1 的游客 token 长期有效（README §8），因此没有过期字段；协议里的
+// 注意事项：v1 的游客 token 长期有效（docs/server.md），因此没有过期字段；协议里的
 // expires_at 恒为 null。
 type Session struct {
 	// PlayerID 是玩家 id，形如 "p-3f9c1a2b4d5e"。

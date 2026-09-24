@@ -1,4 +1,4 @@
-// Command touranki-server 组装并运行权威服务（README §1、§2、§11）。
+// Command touranki-server 组装并运行权威服务（docs/server.md）。
 //
 // 注意事项：本文件只做装配 —— 配置、日志、Core、房间管理器、WebSocket hub 与
 // HTTP 路由。任何游戏规则都不属于这里。
@@ -92,7 +92,7 @@ func main() {
 		if err := server.Shutdown(shutdownContext); err != nil {
 			logger.Warn("http shutdown did not finish cleanly", zap.Error(err))
 		}
-		_ = rooms // 房间只在内存中，没有落盘收尾（README OPEN-5）。
+		_ = rooms // 房间只在内存中，没有落盘收尾（docs/server.md）。
 	}
 }
 
@@ -130,7 +130,7 @@ func build(cfg config.Config, logger *zap.Logger) (http.Handler, *ws.Hub, *room.
 	return handler, hub, rooms
 }
 
-// newLogger 按配置构造日志器（README §11：格式 json / console，级别 debug..error）。
+// newLogger 按配置构造日志器（docs/server.md：格式 json / console，级别 debug..error）。
 func newLogger(cfg config.Config) (*zap.Logger, error) {
 	encoder := zap.NewProductionEncoderConfig()
 	encoder.EncodeTime = zapcore.ISO8601TimeEncoder
