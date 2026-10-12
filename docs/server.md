@@ -78,7 +78,7 @@ curl http://127.0.0.1:8080/healthz
 
 `/root/touranki/web/` 仅为运行静态产物，不是源码仓库。远端修改后先在相应源码仓库提交并推送 GitHub，再准备发布。
 
-主站恢复原 Git 模板及已跟踪的 `public/`，保留原稿的 `draft: true` 和用户原有 Gentoo 主题导入；布局、主题和 Hugo 配置由站点主人自行编辑。修改主站源码后，自行生成并提交 `public/`。`scripts/stage-mainpage.sh` 只读取远端 Git HEAD 的 `public/`，不会再用本机副本同步、删除远端源文件，也不会擅自运行 Hugo 改写模板。
+主站使用 `gentoozh-theme v0.3.23` 模块叠加 Hextra 的原生样式与首页 bento 示例，不放站点级 `layouts/`、自定义 CSS 或自创卡片来覆盖主题。首页启用 `hextra-home` 布局并发布，保留 Gentoo 示例内容供站点主人自行修改；主题通过单一 Gentoo 导入生效，Hextra 由主题间接提供。修改主站源码后，自行生成并提交 `public/`。`scripts/stage-mainpage.sh` 只读取远端 Git HEAD 的 `public/`，不会再用本机副本同步、删除远端源文件，也不会擅自运行 Hugo 改写模板。
 
 `scripts/build-touranki.sh` 只归档远端三个源码仓库各自已提交的 HEAD，在本机临时工作区使用冻结 pnpm 锁文件与 Go 1.27.1 构建 Web／Server／相邻 Core；可用 `SSH_HOST`、`MAINPAGE_REMOTE_SOURCE` 和 `TOURANKI_REMOTE_SOURCE` 指定远端位置。输出仅含生产静态文件与 Linux/amd64 后端，不含原始素材，不改动源码工作树。
 
