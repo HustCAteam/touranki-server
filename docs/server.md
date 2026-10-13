@@ -78,7 +78,7 @@ curl http://127.0.0.1:8080/healthz
 
 `/root/touranki/web/` 仅为运行静态产物，不是源码仓库。远端修改后先在相应源码仓库提交并推送 GitHub，再准备发布。
 
-主站使用 `gentoozh-theme v0.3.23` 模块叠加 Hextra 的原生样式，现已替换为计协品牌、资料与栏目，不再展示 Gentoo 示例社区内容。首页保留 Bento 结构；站点级 `layouts/` 只适配计协数据、元信息、页脚、共建方向和错误页，`assets/css/site.css` 只补素材尺寸与标题换行。活动示例、成员档案等未确定内容明确标为占位，素材来源记录在主站 `data/materials.yaml`。修改主站源码后，生成并提交 `public/`；`scripts/stage-mainpage.sh` 只读取远端 Git HEAD 的 `public/`，不覆盖源码或擅自运行 Hugo。主站 404 由 Caddy 的主站专用错误处理提供，游戏代理与端口映射不受影响。
+主站使用 `gentoozh-theme v0.3.23` 模块叠加 Hextra 的原生样式，现已替换为计协品牌、资料与栏目，不再展示 Gentoo 示例社区内容。首页保留 Bento 结构；站点级 `layouts/` 适配计协数据、元信息、导航、页脚、共建方向和错误页，`assets/css/site.css` 承载 Logo 蓝绿主色生成的 Material 3 明暗配色、响应式搜索入口、素材尺寸与标题换行，不修改主题模块。活动示例、成员档案等未确定内容明确标为占位，素材来源记录在主站 `data/materials.yaml`。修改主站源码后，生成并提交 `public/`；`scripts/stage-mainpage.sh` 只读取远端 Git HEAD 的 `public/`，不覆盖源码或擅自运行 Hugo。主站 404 由 Caddy 的主站专用错误处理提供，游戏代理与端口映射不受影响。
 
 `scripts/build-touranki.sh` 只归档远端三个源码仓库各自已提交的 HEAD，在本机临时工作区使用冻结 pnpm 锁文件与 Go 1.27.1 构建 Web／Server／相邻 Core；可用 `SSH_HOST`、`MAINPAGE_REMOTE_SOURCE` 和 `TOURANKI_REMOTE_SOURCE` 指定远端位置。输出仅含生产静态文件与 Linux/amd64 后端，不含原始素材，不改动源码工作树。
 
