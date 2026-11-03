@@ -59,9 +59,9 @@ curl http://127.0.0.1:8080/healthz
 
 运行服务统一由服务器 `/root/cateam/compose.yaml` 管理：
 
-- `gateway`：Caddy，主机发布 TCP 80／404／443 与 UDP 443；临时 404 与标准 443 都转发到容器 443，按域名直接提供 HTTPS 页面，不进行 404 端口重定向。`/api/*` 与 `/healthz` 原路径代理到后端，支持 WSS。
+- `gateway`：Caddy，主机仅发布 TCP 80／443 与 UDP 443；HTTP 自动跳转到 HTTPS，临时 404 映射已撤销。`/api/*` 与 `/healthz` 原路径代理到后端，支持 WSS。
 - `touranki-server`：非 root、只读根文件系统，监听 Compose 内网 `:8080`，不向宿主机公开端口；`TOURANKI_ALLOWED_ORIGINS=https://touranki.1037.games`。
-- 主页源文件保留在 `/root/mainpage/cateam`，发布文件在其 `public/`；游戏静态文件在 `/root/touranki/web/`。
+- 主页源文件保留在 `/root/mainpage/cateam`，线上文件由 GitHub Actions 发布至 `/srv/hustca/current`；游戏静态文件在 `/root/touranki/web/`。
 - TLS 证书保存在 `cateam_caddy_data` 卷；不要使用 `docker compose down -v` 删除证书存储。
 - 后端仍只有进程内存储。重新部署后端、重启或更换容器会丢失游客会话和对局；不要在进行中的牌局内发布。
 
@@ -78,7 +78,7 @@ curl http://127.0.0.1:8080/healthz
 
 `/root/touranki/web/` 仅为运行静态产物，不是源码仓库。远端修改后先在相应源码仓库提交并推送 GitHub，再准备发布。
 
-主站使用 `gentoozh-theme v0.3.23` 模块叠加 Hextra 的原生样式，现已替换为计协品牌、资料与栏目，不再展示 Gentoo 示例社区内容。首页保留 Bento 结构；站点级 `layouts/` 适配计协数据、元信息、导航、页脚、共建方向和错误页，`assets/css/site.css` 承载 Logo 蓝绿主色生成的 Material 3 明暗配色、响应式搜索入口、素材尺寸与标题换行，不修改主题模块。活动示例、成员档案等未确定内容明确标为占位，素材来源记录在主站 `data/materials.yaml`。修改主站源码后，生成并提交 `public/`；`scripts/stage-mainpage.sh` 只读取远端 Git HEAD 的 `public/`，不覆盖源码或擅自运行 Hugo。主站 404 由 Caddy 的主站专用错误处理提供，游戏代理与端口映射不受影响。
+主站使用 `gentoozh-theme v0.3.23` 模块叠加 Hextra 的原生样式，现已替换为计协品牌、资料与栏目，不再展示 Gentoo 示例社区内容。首页保留 Bento 结构；站点级 `layouts/` 适配计协数据、元信息、导航、页脚、共建方向和错误页，`assets/css/site.css` 承载 Logo 蓝绿主色生成的 Material 3 明暗配色、响应式搜索入口、素材尺寸与标题换行，不修改主题模块。活动示例、成员档案等未确定内容明确标为占位，素材来源记录在主站 `data/materials.yaml`。主站只提交源码与资源，不提交 `public/`；合并到 `main` 后由 GitHub Actions 构建并原子切换发布目录，不运行整套游戏部署脚本。主站 HTTP 404 错误页由 Caddy 的主站专用错误处理提供，与已关闭的临时 404 端口无关。
 
 `scripts/build-touranki.sh` 只归档远端三个源码仓库各自已提交的 HEAD，在本机临时工作区使用冻结 pnpm 锁文件与 Go 1.27.1 构建 Web／Server／相邻 Core；可用 `SSH_HOST`、`MAINPAGE_REMOTE_SOURCE` 和 `TOURANKI_REMOTE_SOURCE` 指定远端位置。输出仅含生产静态文件与 Linux/amd64 后端，不含原始素材，不改动源码工作树。
 
@@ -98,34 +98,26 @@ ssh cateam 'docker compose --project-directory /root/cateam ps'
 ssh cateam 'docker compose --project-directory /root/cateam logs --since 10m'
 ```
 
-已实测 HTTPS 页面、REST 入席／私有三人房／Bot 开局，以及独立 WSS 鉴权和心跳。`http://hustca.cn/` 返回阿里云 **Non-compliance ICP Filing** 拦截，HTTPS 当前可达不代表备案要求已满足；正式公开服务前须完成域名备案／接入备案。此限制不能由 SSH 或 Docker 配置解除。
+`hustca.cn` 已完成 ICP 备案，主页页脚展示 `津ICP备2026016183号`。官网、Touranki 与密码游戏均使用标准 HTTPS，HTTP 入口自动跳转至对应域名的 HTTPS 地址。
 
-### 临时 HTTPS 404 直出及备案后回切
+### 标准端口与独立发布
 
-当前 Compose 使用 `404:443` 和 `443:443`，两个公网端口复用 Caddy 的同一套域名路由及证书，均直接返回网页。80 保留原有 HTTP→HTTPS 规则，不改游戏后端或管理面板。
+- 计协主页：[https://hustca.cn/](https://hustca.cn/)。
+- Touranki：[https://touranki.1037.games/](https://touranki.1037.games/)。
+- 招新小游戏：[https://pg.hustca.cn/](https://pg.hustca.cn/)。
+- Caddy 仅保留 `80:80`、`443:443` 与 `443:443/udp`；不再监听临时 404 端口，也不保留该端口的跳转服务。
+- 密码游戏仅允许 `https://pg.hustca.cn` 分享来源；修改该环境变量或前端链接后，需要重新构建、发布密码游戏，保留 SQLite 数据卷。
 
-- 临时计协主页：[https://hustca.cn:404/](https://hustca.cn:404/)。
-- 临时游戏入口：[https://touranki.1037.games:404/](https://touranki.1037.games:404/)。
-- 标准 HTTPS 443 入口仍保留，兼容已有链接和客户端。
-
-**404 必须使用 `https://`，不再使用之前的 `http://域名:404` 入口。** 真实浏览器已确认两个 404 页面直接返回 200，地址保持在 404，没有浏览器重定向。游戏通过 404 同源入席，REST 返回 200，`wss://touranki.1037.games:404/api/v1/ws` 的鉴权与心跳通过；安全环境有效，API 缓存项为零。
-
-后端 `Config.OriginAllowed` 始终允许 Origin 与请求 Host（含端口）一致的同源请求，因此无需修改 `TOURANKI_ALLOWED_ORIGINS` 或重启后端。此次仅重建网关；后端／面板的容器 ID 和启动时间保持不变。
-
-部署期间 SSH 22 在握手前超时，操作改由证书身份已核对的 Portainer 管理 API 执行宿主机原生 Docker／Compose 完成。临时维护容器已删除，没有改动 Docker／Compose 二进制、宿主机运行库或 SSH 配置。
-
-备案／接入备案完成后回到标准端口：
-
-1. 在本机 `compose.yaml` 删除临时的 `- "404:443"`，保留 80／443 与证书卷。
-2. 删除 `scripts/deploy.sh` 的临时 404 入口提示，避免以后发布仍打印已撤销的入口。
-3. 同步配置并只重建网关，不重建 Touranki 后端：
+仅更新网关配置时，在本机同步配置并只重建网关：
 
 ```bash
 rsync -a compose.yaml cateam:/root/cateam/compose.yaml
 ssh cateam 'docker compose --project-directory /root/cateam config --quiet && docker compose --project-directory /root/cateam up -d --no-build --pull never --no-deps gateway'
 ```
 
-上述回切命令依赖 SSH 连通；若 SSH 尚未恢复，可通过 Portainer 管理 API 执行相同的原生 Compose 操作。不要为回切运行整套 `scripts/deploy.sh` 或重建整个外部编排，也不要删除数据卷，以免丢失正在进行的对局或证书。
+不要为端口调整运行整套 `scripts/deploy.sh` 或删除数据卷。网关重建会短暂断开连接，但不重建 Touranki 后端，不清空服务端的会话与对局。管理面板仍独立使用 9443。
+
+Touranki 的游客身份和房间记录保存在当前标签页的 `sessionStorage`；不同端口属于不同浏览器来源。原临时入口的身份不会自动迁移到标准 HTTPS，玩家需从标准地址重新进入。
 
 ### 管理面板
 
