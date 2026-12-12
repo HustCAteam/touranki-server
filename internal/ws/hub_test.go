@@ -1,9 +1,12 @@
 package ws
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -29,8 +32,7 @@ type actionCall struct {
 
 // fakeRooms 是 Rooms 的假实现。
 //
-// 注意事项：它模仿真实房间管理器的推送习惯——response 与房间快照都由管理器自己经
-// Sink（Hub.Deliver）发出，因此测试同时验证了「Hub 不再补发第二条 response」。
+// response 和 sync 走绑定原连接的 reply，快照广播仍按玩家地址投递。
 type fakeRooms struct {
 	mu sync.Mutex
 
@@ -54,34 +56,39 @@ func (f *fakeRooms) RoomOf(playerID string) (string, bool) {
 	return roomID, ok
 }
 
-func (f *fakeRooms) State(roomID, playerID string, sinceSeq *int64) (*api.RoomState, *api.Error) {
+func (f *fakeRooms) Sync(ctx context.Context, roomID, playerID string, sinceSeq *int64, reply func(api.ServerMessage) bool) *api.Error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.stateErr != nil {
-		return nil, f.stateErr
+		return f.stateErr
 	}
 	if f.state == nil {
-		return nil, api.NewError(api.CodeRoomNotFound, "房间不存在")
+		return api.NewError(api.CodeRoomNotFound, "房间不存在")
 	}
-	state := *f.state
-	state.Room = f.snapshot
-	if sinceSeq != nil {
-		state.Events = f.events
+	state := f.state
+	if !reply(api.ServerMessage{
+		Type: api.MsgState, Seq: &state.Seq, State: state.State, Private: state.Private,
+		Pending: state.Pending, LegalActions: state.LegalActions, WaitingFor: state.WaitingFor,
+	}) {
+		return nil
 	}
-	return &state, nil
+	if sinceSeq != nil && len(f.events) > 0 && string(f.events) != "[]" {
+		reply(api.ServerMessage{Type: api.MsgEvents, Seq: &state.Seq, Events: f.events})
+	}
+	return nil
 }
 
-func (f *fakeRooms) Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage) *api.Error {
+func (f *fakeRooms) Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage, reply func(api.ServerMessage) bool) *api.Error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.actions = append(f.actions, actionCall{roomID: roomID, playerID: playerID, requestID: requestID, action: string(action)})
-	apiErr, hub := f.actionErr, f.hub
-	f.mu.Unlock()
-
-	if hub != nil {
-		ok := apiErr == nil
-		hub.Deliver(playerID, api.ServerMessage{Type: api.MsgResponse, RequestID: requestID, OK: &ok, Error: apiErr})
+	if f.actionErr != nil {
+		return f.actionErr
 	}
-	return apiErr
+	ok := true
+	reply(api.ServerMessage{Type: api.MsgResponse, RequestID: requestID, OK: &ok})
+	f.hub.Deliver(playerID, api.ServerMessage{Type: api.MsgState, Seq: &f.state.Seq, State: f.state.State})
+	return nil
 }
 
 func (f *fakeRooms) PresenceChanged(playerID string) {
@@ -173,6 +180,13 @@ func newHarness(t *testing.T, tune func(*Deps)) *harness {
 
 	server := httptest.NewServer(hub)
 	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := hub.Shutdown(ctx); err != nil {
+			t.Errorf("测试结束时连接未排空: %v", err)
+		}
+	})
 
 	return &harness{
 		hub:      hub,
@@ -181,6 +195,16 @@ func newHarness(t *testing.T, tune func(*Deps)) *harness {
 		wsURL:    "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/ws",
 		httpURL:  server.URL + "/api/v1/ws",
 	}
+}
+
+func (h *Hub) snapshotConns() []*conn {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	conns := make([]*conn, 0, len(h.conns))
+	for _, c := range h.conns {
+		conns = append(conns, c)
+	}
+	return conns
 }
 
 func (h *harness) newSession(t *testing.T, name string) session.Session {
@@ -284,19 +308,22 @@ func (c *testClient) expect(t *testing.T, msgType string) received {
 	return received{}
 }
 
-// expectClosed 等待连接以指定关闭码结束。
-func (c *testClient) expectClosed(t *testing.T, code int) {
+// expectClosed 等待连接以指定关闭码结束并返回关闭原因。
+func (c *testClient) expectClosed(t *testing.T, code int) string {
 	t.Helper()
 	select {
 	case err := <-c.errs:
-		if got := int(websocket.CloseStatus(err)); got != code {
-			t.Fatalf("期望关闭码 %d，实际 %d: %v", code, got, err)
+		var closed websocket.CloseError
+		if !errors.As(err, &closed) || int(closed.Code) != code {
+			t.Fatalf("期望关闭码 %d，实际: %v", code, err)
 		}
+		return closed.Reason
 	case got := <-c.msgs:
 		t.Fatalf("期望连接关闭，却收到 %q 消息: %s", got.msg.Type, got.raw)
 	case <-time.After(3 * time.Second):
 		t.Fatalf("等待关闭码 %d 超时", code)
 	}
+	return ""
 }
 
 // expectSilence 断言在给定时长内既没有消息、连接也没有结束。
@@ -422,6 +449,40 @@ func TestNewConnectionSupersedesOldOne(t *testing.T) {
 	}
 	second.sendRaw(t, `{"type":"ping","ts":1}`)
 	second.expect(t, api.MsgPong)
+}
+
+func TestExpireClosesOnlyCurrentConnectionAndKeepsSession(t *testing.T) {
+	h := newHarness(t, nil)
+	sess := h.newSession(t, "灵梦")
+	first := h.authenticate(t, sess.Token)
+	first.expect(t, api.MsgWelcome)
+	finished := h.hub.snapshotConns()[0].finished
+
+	other := h.newSession(t, "魔理沙")
+	peer := h.authenticate(t, other.Token)
+	peer.expect(t, api.MsgWelcome)
+
+	h.hub.Expire(sess.PlayerID)
+	// 不等旧连接收到关闭帧就用同一个 token 重连。
+	next := h.authenticate(t, sess.Token)
+	if got := next.expect(t, api.MsgWelcome); got.msg.PlayerID != sess.PlayerID {
+		t.Fatalf("重连后的玩家身份变化: %s", got.raw)
+	}
+	if reason := first.expectClosed(t, api.CloseRoomExpired); reason != "ROOM_EXPIRED" {
+		t.Fatalf("错误的房间过期关闭原因: %q", reason)
+	}
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("房间过期后旧连接未退出")
+	}
+	if !h.sessions.IsOnline(sess.PlayerID) {
+		t.Fatal("旧连接退出后重连玩家应保持在线")
+	}
+	h.hub.Deliver(sess.PlayerID, api.ServerMessage{Type: api.MsgPong})
+	next.expect(t, api.MsgPong)
+	peer.send(t, api.ClientMessage{Type: api.MsgPing})
+	peer.expect(t, api.MsgPong)
 }
 
 func TestDeliverOnlyReachesAddressedPlayer(t *testing.T) {
@@ -553,7 +614,9 @@ func TestActionIsForwardedToRooms(t *testing.T) {
 	if resp.msg.RequestID != "c-0001" || resp.msg.OK == nil || !*resp.msg.OK {
 		t.Fatalf("response 消息不正确: %s", resp.raw)
 	}
-	client.expectSilence(t, 150*time.Millisecond)
+	client.expect(t, api.MsgState)
+	client.send(t, api.ClientMessage{Type: api.MsgPing})
+	client.expect(t, api.MsgPong)
 
 	calls := h.rooms.actionCalls()
 	if len(calls) != 1 {
@@ -588,6 +651,214 @@ func TestActionOutsideRoomRepliesError(t *testing.T) {
 	if got.msg.RequestID != "c-0002" {
 		t.Fatalf("error 应回带 request_id，实际: %s", got.raw)
 	}
+}
+
+func TestRoomRoutingErrorsReachRequesterOnce(t *testing.T) {
+	h := newHarness(t, nil)
+	sess := h.newSession(t, "灵梦")
+	h.rooms.useRoom(sess.PlayerID, "r-1", &api.RoomState{}, nil)
+	client := h.authenticate(t, sess.Token)
+	client.expect(t, api.MsgWelcome)
+	client.expect(t, api.MsgRoom)
+	client.expect(t, api.MsgState)
+
+	h.rooms.mu.Lock()
+	h.rooms.actionErr = api.NewError(api.CodeNotInRoom, "已离开")
+	h.rooms.stateErr = api.NewError(api.CodeRoomNotFound, "房间不存在")
+	h.rooms.mu.Unlock()
+	client.sendRaw(t, `{"type":"action","request_id":"a1","action":{"type":"pass"}}`)
+	client.sendRaw(t, `{"type":"sync","request_id":"s1"}`)
+	client.send(t, api.ClientMessage{Type: api.MsgPing})
+	for _, want := range []struct{ id, code string }{{"a1", api.CodeNotInRoom}, {"s1", api.CodeRoomNotFound}} {
+		got := client.expect(t, api.MsgError)
+		if got.msg.RequestID != want.id || got.msg.Error == nil || got.msg.Error.Code != want.code {
+			t.Fatalf("应按原 request_id 返回路由错误，实际: %s", got.raw)
+		}
+	}
+	client.expect(t, api.MsgPong)
+}
+
+// blockedRooms 模拟已进入管理器但尚未返回的操作。替换连接不能等待它释放。
+type blockedRooms struct {
+	Rooms
+	started chan pendingAction
+	resume  chan struct{}
+}
+
+type pendingAction struct {
+	ctx   context.Context
+	reply func(api.ServerMessage) bool
+}
+
+func (r *blockedRooms) Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage, reply func(api.ServerMessage) bool) *api.Error {
+	r.started <- pendingAction{ctx, reply}
+	<-r.resume
+	return nil
+}
+
+func TestReplacementCancelsInFlightActionAndShutdownWaitsForIt(t *testing.T) {
+	blocked := &blockedRooms{started: make(chan pendingAction, 1), resume: make(chan struct{})}
+	h := newHarness(t, func(deps *Deps) {
+		blocked.Rooms = deps.Rooms
+		deps.Rooms = blocked
+	})
+	resume := sync.OnceFunc(func() { close(blocked.resume) })
+	defer resume()
+	sess := h.newSession(t, "灵梦")
+	h.rooms.useRoom(sess.PlayerID, "r-1", &api.RoomState{Seq: 7}, nil)
+	old := h.authenticate(t, sess.Token)
+	old.expect(t, api.MsgWelcome)
+	old.expect(t, api.MsgRoom)
+	old.expect(t, api.MsgState)
+	old.sendRaw(t, `{"type":"action","request_id":"old","action":{"type":"pass"}}`)
+	var call pendingAction
+	select {
+	case call = <-blocked.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("旧连接请求未到达房间")
+	}
+
+	next := h.authenticate(t, sess.Token)
+	next.expect(t, api.MsgWelcome)
+	if call.ctx.Err() == nil {
+		t.Fatal("新连接收到 welcome 时，旧连接的请求仍可提交")
+	}
+	if call.reply(api.ServerMessage{Type: api.MsgResponse, RequestID: "old"}) {
+		t.Fatal("已失效的回执仍然入队")
+	}
+	old.expectClosed(t, api.CloseBadMessage)
+	next.expect(t, api.MsgRoom)
+	next.expect(t, api.MsgState)
+	next.send(t, api.ClientMessage{Type: api.MsgPing})
+	next.expect(t, api.MsgPong)
+	if !h.sessions.IsOnline(sess.PlayerID) {
+		t.Fatal("旧连接被替换后不应把新连接标记为离线")
+	}
+
+	// 排除新连接，只剩已经不在投递表内、仍在等待房间的旧请求。
+	finished := h.hub.snapshotConns()[0].finished
+	_ = next.conn.CloseNow()
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("新连接未收尾")
+	}
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := h.hub.Shutdown(expired); !errors.Is(err, context.Canceled) {
+		t.Fatalf("停机漏等被替换的在途请求: %v", err)
+	}
+	resume()
+	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	if err := h.hub.Shutdown(ctx); err != nil {
+		t.Fatalf("在途请求退出后应能继续排空: %v", err)
+	}
+}
+
+// 在 HTTP 已完成升级后挡住第一条数据帧，不靠填满内核缓冲区模拟慢读者。
+type pausedTransport struct {
+	http.ResponseWriter
+	paused chan struct{}
+	resume chan struct{}
+}
+
+func (p pausedTransport) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := p.ResponseWriter.(http.Hijacker).Hijack()
+	if err == nil {
+		rw.Writer.Reset(&pausedWriter{Writer: conn, paused: p.paused, resume: p.resume})
+	}
+	return conn, rw, err
+}
+
+type pausedWriter struct {
+	io.Writer
+	once   sync.Once
+	paused chan struct{}
+	resume chan struct{}
+}
+
+func (w *pausedWriter) Write(b []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.paused)
+		<-w.resume
+	})
+	return w.Writer.Write(b)
+}
+
+func TestSlowReaderDoesNotBlockRoomOrEscapeShutdown(t *testing.T) {
+	h := newHarness(t, nil)
+	other := h.newSession(t, "魔理沙")
+	peer := h.authenticate(t, other.Token)
+	peer.expect(t, api.MsgWelcome)
+	peerFinished := h.hub.snapshotConns()[0].finished
+
+	paused, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.hub.ServeHTTP(pausedTransport{w, paused, resume}, r)
+	}))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	slow := h.newSession(t, "灵梦")
+	client, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseNow()
+	if err := client.Write(ctx, websocket.MessageText, []byte(`{"type":"auth","token":"`+slow.Token+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-paused:
+	case <-ctx.Done():
+		t.Fatal("写协程没有开始写 welcome")
+	}
+
+	go func() {
+		for range outboundQueueSize + 1 {
+			h.hub.Deliver(slow.PlayerID, api.ServerMessage{Type: api.MsgRoom})
+		}
+		h.hub.Deliver(other.PlayerID, api.ServerMessage{Type: api.MsgRoom})
+	}()
+	peer.expect(t, api.MsgRoom)
+	_ = peer.conn.CloseNow()
+	select {
+	case <-peerFinished:
+	case <-ctx.Done():
+		t.Fatal("健康连接未收尾")
+	}
+
+	expired, stop := context.WithCancel(context.Background())
+	stop()
+	if err := h.hub.Shutdown(expired); !errors.Is(err, context.Canceled) {
+		t.Fatalf("写协程阻塞时停机未等待: %v", err)
+	}
+	release()
+	_, data, err := client.Read(ctx)
+	var welcome api.ServerMessage
+	if err != nil || json.Unmarshal(data, &welcome) != nil || welcome.Type != api.MsgWelcome {
+		t.Fatalf("首帧不是 welcome: %s, %v", data, err)
+	}
+	if _, _, err := client.Read(ctx); websocket.CloseStatus(err) != api.CloseBadMessage {
+		t.Fatalf("队列溢出应以 4002 关闭，不能继续发送积压帧或被停机码覆盖: %v", err)
+	}
+	if err := h.hub.Shutdown(ctx); err != nil {
+		t.Fatalf("写协程恢复后未排空: %v", err)
+	}
+}
+
+func TestShutdownIncludesUnauthenticatedConnections(t *testing.T) {
+	h := newHarness(t, nil)
+	client := h.connect(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := h.hub.Shutdown(ctx); err != nil {
+		t.Fatalf("停机未排空等待 auth 的连接: %v", err)
+	}
+	client.expectClosed(t, int(websocket.StatusGoingAway))
 }
 
 // waitForWithin 轮询等待条件成立，超时即失败。
@@ -643,11 +914,11 @@ func TestShutdownDrainsConnections(t *testing.T) {
 	for _, c := range live {
 		select {
 		case <-c.finished:
-		case <-time.After(time.Second):
-			t.Fatal("连接未收尾")
+		default:
+			t.Fatal("Shutdown 返回时连接尚未收尾")
 		}
 	}
-	// 读协程 / 写协程都不残留（库自己的关闭握手协程最长 5s，客户端正常回应时几乎立即退出）。
+	// 正常关闭握手已经由写协程完成，不能留下后台处理连接的协程。
 	waitForWithin(t, 5*time.Second, func() bool { return runtime.NumGoroutine() <= baseline+2 })
 }
 
@@ -700,6 +971,10 @@ func TestNonGetMethodIsRejected(t *testing.T) {
 	if got := resp.Header.Get("Allow"); got != http.MethodGet {
 		t.Fatalf("405 应带 Allow: GET，实际 %q", got)
 	}
+	var env api.Envelope
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil || env.Error == nil || env.Error.Code != api.CodeBadMessage {
+		t.Fatalf("405 应带错误信封: %+v, %v", env, err)
+	}
 }
 
 func TestDisallowedOriginIsRejected(t *testing.T) {
@@ -732,6 +1007,40 @@ func TestDisallowedOriginIsRejected(t *testing.T) {
 	var env api.Envelope
 	if err := json.Unmarshal(body, &env); err != nil || env.Error == nil || env.Error.Code != api.CodeForbidden {
 		t.Fatalf("403 应带 FORBIDDEN 信封，实际: %s", body)
+	}
+}
+
+func TestWebSocketUsesActualSchemeAndExactOrigin(t *testing.T) {
+	h := newHarness(t, func(deps *Deps) {
+		deps.Config.AllowedOrigins = []string{"https://[::1]"}
+	})
+	origin := strings.TrimSuffix(h.httpURL, "/api/v1/ws")
+	for _, tc := range []struct {
+		origin  string
+		allowed bool
+	}{
+		{origin, true},
+		{strings.Replace(origin, "http://", "https://", 1), false},
+		{"https://[::1]", true},
+		{"http://[::1]:443", false},
+		{"https://[::1]:443/not-an-origin", false},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			header := http.Header{"Origin": {tc.origin}, "X-Forwarded-Proto": {"https"}}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			conn, resp, err := websocket.Dial(ctx, h.wsURL, &websocket.DialOptions{HTTPHeader: header})
+			if conn != nil {
+				defer conn.CloseNow()
+			}
+			if tc.allowed {
+				if err != nil {
+					t.Fatalf("合法来源握手失败: %v", err)
+				}
+			} else if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("非法来源握手应为 403: %v, %v", resp, err)
+			}
+		})
 	}
 }
 

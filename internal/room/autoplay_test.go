@@ -22,149 +22,53 @@ import (
 // Core 会拒绝 pass；代打失败却照样记了玩家一次超时，连续几轮就把玩家判认输 ——
 // 相当于「因为服务器不会打，判玩家输」。现在改为依次尝试候选动作，只有真正打出动作才记超时。
 
-func TestAutomaticActionsPreserveCoreActions(t *testing.T) {
-	legal := []tourankicore.LegalAction{
-		{Type: "pass"},
-		{Type: "attack", Targets: []string{"p-2"}},
-		{Type: "attack", Targets: []string{"p-3"}},
-		{Type: "attack", Targets: []string{"p-2", "p-3"}, AttackAll: true},
+func TestDecisionMemoryFollowsVisibility(t *testing.T) {
+	r := room{members: []member{{playerID: "a"}, {playerID: "b"}}}
+	o := outcome{seq: 4, events: []coreEvent{
+		{seq: 2, visibility: "private", to: []string{"a"}, raw: json.RawMessage(`{"type":"revealed","data":{"player":"c","role":"nue"}}`)},
+		{seq: 3, visibility: "public", raw: json.RawMessage(`{"type":"died","data":{"player":"d","by":"a","cause":"attack"}}`)},
+		{seq: 4, visibility: "public", raw: json.RawMessage(`{"type":"extra_turn","data":{"player":"b"}}`)},
+		{seq: 4, visibility: "public", raw: json.RawMessage(`{"type":"turn_started","data":{"player":"b"}}`)},
+	}}
+	r.observe(o)
+	r.lastOutcome = o
+	r.observe(o)
+	if r.members[0].memory.Roles["c"] != "nue" || r.members[1].memory.Roles["c"] != "" {
+		t.Fatal("private role crossed seats")
 	}
-
-	actions := automaticActions(legal, false)
-	if len(actions) != len(legal) {
-		t.Fatalf("候选数 = %d, want %d", len(actions), len(legal))
-	}
-	if got := canonicalJSON(t, actions[0]); got != `{"type":"pass"}` {
-		t.Errorf("超时代打第一候选 = %s, want pass", got)
-	}
-	if got := canonicalJSON(t, actions[3]); got != `{"attack_all":true,"targets":["p-2","p-3"],"type":"attack"}` {
-		t.Errorf("Master Spark 全体攻击 = %s", got)
-	}
-
-	bot := automaticActions(legal, true)
-	if got := canonicalJSON(t, bot[0]); got != `{"targets":["p-2"],"type":"attack"}` {
-		t.Errorf("Bot 第一候选 = %s, want attack", got)
-	}
-	if got := canonicalJSON(t, bot[len(bot)-1]); got != `{"type":"pass"}` {
-		t.Errorf("Bot 最后候选 = %s, want pass", got)
-	}
-}
-
-func TestAutomaticActionsPromptPolicy(t *testing.T) {
-	t.Run("allow_pass", func(t *testing.T) {
-		legal := []tourankicore.LegalAction{
-			{Type: "respond", PromptID: "pr-1", Value: json.RawMessage("true")},
-			{Type: "respond", PromptID: "pr-1", Value: json.RawMessage("false")},
-			{Type: "pass", PromptID: "pr-1"},
+	for _, m := range r.members {
+		if m.memory.Deaths != 1 || m.memory.Kills["a"] != 1 || !m.memory.ExtraTurn {
+			t.Fatalf("incorrect public memory: %+v", m.memory)
 		}
-		actions := automaticActions(legal, false)
-		if got := canonicalJSON(t, actions[0]); got != `{"prompt_id":"pr-1","type":"pass"}` {
-			t.Errorf("第一候选 = %s, want prompt pass", got)
-		}
-	})
-
-	t.Run("required_yes_no_prefers_false", func(t *testing.T) {
-		legal := []tourankicore.LegalAction{
-			{Type: "respond", PromptID: "pr-2", Value: json.RawMessage("true")},
-			{Type: "respond", PromptID: "pr-2", Value: json.RawMessage("false")},
-		}
-		actions := automaticActions(legal, false)
-		if got := canonicalJSON(t, actions[0]); got != `{"prompt_id":"pr-2","type":"respond","value":false}` {
-			t.Errorf("第一候选 = %s, want false response", got)
-		}
-	})
-
-	t.Run("selection_keeps_core_order", func(t *testing.T) {
-		legal := []tourankicore.LegalAction{
-			{Type: "respond", PromptID: "pr-3", Value: json.RawMessage(`"obey"`)},
-			{Type: "respond", PromptID: "pr-3", Value: json.RawMessage(`"nothing"`)},
-		}
-		actions := automaticActions(legal, false)
-		if got := canonicalJSON(t, actions[0]); got != `{"prompt_id":"pr-3","type":"respond","value":"obey"}` {
-			t.Errorf("第一候选 = %s, want first Core option", got)
-		}
-	})
-}
-
-func TestAutomaticActionsNormalPriority(t *testing.T) {
-	legal := []tourankicore.LegalAction{
-		{Type: "ability", Ability: "utsuho_mega_flare", Params: map[string]string{"slot": "0"}},
-		{Type: "move", Mode: "adjacent", Slot: new(1)},
-		{Type: "move", Mode: "dice"},
-	}
-	actions := automaticActions(legal, false)
-	if len(actions) != 3 {
-		t.Fatalf("候选数 = %d, want 3", len(actions))
-	}
-	if got := canonicalJSON(t, actions[0]); got != `{"mode":"dice","type":"move"}` {
-		t.Errorf("第一候选 = %s, want dice move", got)
-	}
-	if got := canonicalJSON(t, actions[len(actions)-1]); !strings.Contains(got, `"type":"ability"`) {
-		t.Errorf("主动能力应排在普通行动之后，实际 %s", got)
 	}
 }
 
 // TestTimeoutWithoutLegalAutoPlayDoesNotStrike 覆盖「代打打不动」时的策略：只顺延时限、不记超时。
-//
-// 做法：把房间的回合步骤改成代打没有候选的值（等价于所有候选都被 Core 拒绝），再让它超时。
-// 阈值设为 1 次超时即认输，因此这个用例能区分「不计数」与「计数」。
 func TestTimeoutWithoutLegalAutoPlayDoesNotStrike(t *testing.T) {
-	f := newTimerFixture(t, 1)
-	idle := f.players[0].PlayerID
-
-	f.manager.mu.Lock()
-	target := f.manager.rooms[f.roomID]
-	f.manager.mu.Unlock()
-	if target == nil {
-		t.Fatal("room not found")
+	for _, tc := range []struct {
+		name  string
+		legal []tourankicore.LegalAction
+	}{
+		{"empty", nil}, {"rejected", []tourankicore.LegalAction{{Type: "pass"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := &scriptedCore{reject: map[string]bool{"pass": true}, legal: tc.legal}
+			m, players, id, clock := newScriptedFixture(t, core)
+			m.timeoutStrikes = 1
+			before, err := m.State(id, players[0].PlayerID, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Tick(clock.Advance(31 * time.Second))
+			after, err := m.State(id, players[0].PlayerID, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Room.Result != nil || after.Seq != before.Seq || after.Room.TurnDeadline == nil || !after.Room.TurnDeadline.After(*before.Room.TurnDeadline) {
+				t.Fatalf("failed automatic step changed state or deadline not renewed: %+v", after)
+			}
+		})
 	}
-
-	target.mu.Lock()
-	target.turnPlayer = idle
-	target.turnStep = "no_such_step"
-	// 开局落位可能留下 choose_place 询问：这里要考察的是「没有候选动作」这条路径，
-	// 所以把 pending 一并清掉（有 pending 时代打会去回应它）。
-	target.pendingTo = ""
-	target.pendingRaw = nil
-	beforeSeq := target.seq
-	beforeDeadline := target.deadline
-	target.mu.Unlock()
-
-	f.tick(31 * time.Second)
-
-	if result := f.room(t).Result; result != nil {
-		t.Fatalf("代打打不动时不该判认输：%+v", result)
-	}
-	target.mu.Lock()
-	deadline, step, afterSeq := target.deadline, target.turnStep, target.seq
-	target.mu.Unlock()
-
-	if deadline.IsZero() {
-		t.Error("代打打不动时应顺延时限，而不是清空")
-	}
-	if !deadline.After(beforeDeadline) {
-		t.Errorf("时限未顺延：%v → %v", beforeDeadline, deadline)
-	}
-	if step != "no_such_step" {
-		t.Errorf("step = %q, want 保持 no_such_step（不该有动作被应用）", step)
-	}
-	if afterSeq != beforeSeq {
-		t.Errorf("seq = %d → %d，want 不变（没有动作被应用）", beforeSeq, afterSeq)
-	}
-}
-
-// canonicalJSON 把候选动作规范化成可比字符串。
-func canonicalJSON(t *testing.T, raw json.RawMessage) string {
-	t.Helper()
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		t.Fatalf("unmarshal %s: %v", raw, err)
-	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		t.Fatalf("marshal %v: %v", value, err)
-	}
-	return string(encoded)
 }
 
 // scriptedCore 是按脚本应答的假 Core：把某些 action.type 一律以 ILLEGAL_ACTION 拒绝。
@@ -178,7 +82,20 @@ type scriptedCore struct {
 	legal  []tourankicore.LegalAction // Core 权威枚举的动作
 	// requireAttackAll 模拟只接受 Master Spark 显式全体攻击的规则。
 	requireAttackAll bool
+	attackChoices    bool
+	seq              int64
 	actors           []string // create 请求里的玩家 id（用于组装 state）
+}
+
+func (c *scriptedCore) DeleteGame(context.Context, string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.actors = nil
+	return nil
+}
+
+func (c *scriptedCore) HandlePlayer(ctx context.Context, req []byte) ([]byte, error) {
+	return c.Handle(ctx, req)
 }
 
 func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
@@ -218,6 +135,20 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 	if c.requireAttackAll && parsed.Action.Type == "attack" && !parsed.Action.AttackAll {
 		reject = true
 	}
+	if !reject && parsed.Action.Type != "state" {
+		c.seq++
+	}
+	seq := c.seq
+	events := "[]"
+	if parsed.Action.Type == "start" {
+		events = fmt.Sprintf(`[{"seq":%d,"type":"turn_started","visibility":"public","data":{"player":%q}}]`, seq, c.actors[0])
+		if c.attackChoices {
+			c.legal = []tourankicore.LegalAction{{Type: "pass"}, {Type: "attack", Targets: c.actors[1:2]}, {Type: "attack", Targets: c.actors[2:3]}}
+			if c.requireAttackAll {
+				c.legal = append(c.legal, tourankicore.LegalAction{Type: "attack", Targets: c.actors[1:], AttackAll: true})
+			}
+		}
+	}
 	state := c.state()
 	c.mu.Unlock()
 
@@ -227,8 +158,8 @@ func (c *scriptedCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 			parsed.RequestID, parsed.GameID)), nil
 	}
 	return []byte(fmt.Sprintf(
-		`{"protocol":1,"request_id":%q,"game_id":%q,"seq":1,"ok":true,"state":%s,"pending":null,"events":[]}`,
-		parsed.RequestID, parsed.GameID, state)), nil
+		`{"protocol":1,"request_id":%q,"game_id":%q,"seq":%d,"ok":true,"state":%s,"pending":null,"events":%s}`,
+		parsed.RequestID, parsed.GameID, seq, state, events)), nil
 }
 
 // LegalActions 返回测试显式配置的权威动作列表。
@@ -316,7 +247,7 @@ func newScriptedFixture(t *testing.T, core coreEngine) (*Manager, []session.Sess
 // 攻击回退从不执行、被拒的 pass 仍记玩家一次超时、时限也不重挂（下一 Tick 立刻重试同一 pass）。
 // 这个用例把这条路径钉死：假 Core 只拒绝 pass，代打必须接着尝试攻击。
 func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
-	core := &scriptedCore{reject: map[string]bool{"pass": true}}
+	core := &scriptedCore{reject: map[string]bool{"pass": true}, attackChoices: true}
 	manager, players, roomID, clock := newScriptedFixture(t, core)
 	actor := players[0].PlayerID
 
@@ -327,18 +258,7 @@ func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
 		t.Fatal("room not found")
 	}
 
-	target.mu.Lock()
-	target.turnPlayer = actor
-	target.turnStep = "attack"
-	core.legal = []tourankicore.LegalAction{
-		{Type: "pass"},
-		{Type: "attack", Targets: []string{players[1].PlayerID}},
-		{Type: "attack", Targets: []string{players[2].PlayerID}},
-	}
-	target.deadline = clock.Now().Add(-time.Second) // 已超时
-	target.mu.Unlock()
-
-	manager.Tick(clock.Now())
+	manager.Tick(clock.Advance(31 * time.Second))
 
 	actions := core.actions()
 	if len(actions) < 2 {
@@ -357,7 +277,7 @@ func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
 	if !seated || member.timeouts != 1 {
 		t.Errorf("timeouts = %d, want 1（挂机记一次超时）", member.timeouts)
 	}
-	if len(target.pendingRaw) > 0 {
+	if len(target.lastOutcome.pending) > 0 {
 		t.Error("假 Core 不产生 pending，不该有待处理选择")
 	}
 	if !deadline.After(clock.Now()) {
@@ -368,10 +288,10 @@ func TestAutoPlayTriesNextCandidateWhenCoreRejects(t *testing.T) {
 // TestAutoPlayPreservesExplicitAttackAll 覆盖 Master Spark 的显式全体攻击模式。
 //
 // Master Spark 不能由「targets 恰好包含全体」推断；请求必须保留 Core 合法动作里的
-// attack_all=true。代打会先试单目标，再提交显式全体攻击，否则房间会永久顺延时限。
+// attack_all=true。即使其他候选被拒，也不能丢失全体模式。
 func TestAutoPlayPreservesExplicitAttackAll(t *testing.T) {
-	core := &scriptedCore{reject: map[string]bool{"pass": true}, requireAttackAll: true}
-	manager, players, roomID, clock := newScriptedFixture(t, core)
+	core := &scriptedCore{reject: map[string]bool{"pass": true}, requireAttackAll: true, attackChoices: true}
+	manager, _, roomID, clock := newScriptedFixture(t, core)
 
 	manager.mu.Lock()
 	target := manager.rooms[roomID]
@@ -380,27 +300,11 @@ func TestAutoPlayPreservesExplicitAttackAll(t *testing.T) {
 		t.Fatal("room not found")
 	}
 
-	target.mu.Lock()
-	target.turnPlayer = players[0].PlayerID
-	target.turnStep = "attack"
-	core.legal = []tourankicore.LegalAction{
-		{Type: "pass"},
-		{Type: "attack", Targets: []string{players[1].PlayerID}},
-		{Type: "attack", Targets: []string{players[2].PlayerID}},
-		{Type: "attack", Targets: []string{players[1].PlayerID, players[2].PlayerID}, AttackAll: true},
-	}
-	target.deadline = clock.Now().Add(-time.Second)
-	target.mu.Unlock()
-
-	manager.Tick(clock.Now())
+	manager.Tick(clock.Advance(31 * time.Second))
 
 	actions := core.actions()
-	if len(actions) < 4 {
-		t.Fatalf("代打只发了 %v, want [..., pass, attack:1, attack:1, attack:all]", actions)
-	}
-	tail := actions[len(actions)-4:]
-	if tail[0] != "pass" || tail[3] != "attack:all" {
-		t.Fatalf("代打动作序列结尾 = %v, want [pass attack:1 attack:1 attack:all]", tail)
+	if len(actions) == 0 || actions[len(actions)-1] != "attack:all" {
+		t.Fatalf("未提交明确的全体攻击: %v", actions)
 	}
 
 	target.mu.Lock()

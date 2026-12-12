@@ -483,6 +483,9 @@ func TestCreateSession(t *testing.T) {
 	res := env.do(http.MethodPost, "/api/v1/sessions", reqOpts{body: `{"name":"  妖梦  "}`})
 
 	res.requireStatus(t, http.StatusOK)
+	if got := res.header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("含 token 的响应 Cache-Control = %q", got)
+	}
 	var created api.Session
 	if err := json.Unmarshal(res.requireData(t), &created); err != nil {
 		t.Fatalf("解析 session 失败：%v", err)
@@ -558,20 +561,37 @@ func TestProtectedRoutesRejectBadToken(t *testing.T) {
 func TestWrongMethodOnKnownPath(t *testing.T) {
 	env := newTestEnv(t, config.Config{})
 
-	cases := []struct{ method, path string }{
-		{http.MethodPost, "/healthz"},
-		{http.MethodGet, "/api/v1/sessions"},
-		{http.MethodDelete, "/api/v1/rooms"},
-		{http.MethodDelete, "/api/v1/rooms/r-1a2b"},
-		{http.MethodPut, "/api/v1/rooms/r-1a2b/join"},
-		{http.MethodPost, "/api/v1/rooms/r-1a2b/state"},
+	cases := []struct{ method, path, allow string }{
+		{http.MethodPost, "/healthz", "GET, HEAD"},
+		{http.MethodGet, "/api/v1/sessions", "POST"},
+		{http.MethodDelete, "/api/v1/rooms", "GET, HEAD, POST"},
+		{http.MethodDelete, "/api/v1/rooms/r-1a2b", "GET, HEAD"},
+		{http.MethodPut, "/api/v1/rooms/r-1a2b/join", "POST"},
+		{http.MethodPost, "/api/v1/rooms/r-1a2b/state", "GET, HEAD"},
+		{http.MethodPost, "/api/v1/rooms/r-1a2b/bots", "PUT"},
+		{http.MethodPost, "/api/v1/ws", "GET, HEAD"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			res := env.do(tc.method, tc.path, reqOpts{token: env.player.Token})
 			res.requireStatus(t, http.StatusMethodNotAllowed)
 			res.requireError(t, api.CodeBadMessage)
+			if got := res.header.Get("Allow"); got != tc.allow {
+				t.Fatalf("Allow = %q, want %q", got, tc.allow)
+			}
 		})
+	}
+}
+
+func TestUnknownPathReturnsJSON(t *testing.T) {
+	env := newTestEnv(t, config.Config{})
+	for _, method := range []string{http.MethodGet, http.MethodOptions} {
+		res := env.do(method, "/api/v1/rooms/r-1a2b/unknown", reqOpts{origin: env.server.URL})
+		res.requireStatus(t, http.StatusNotFound)
+		res.requireError(t, api.CodeBadMessage)
+		if got := res.header.Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+			t.Fatalf("404 Content-Type = %q", got)
+		}
 	}
 }
 
@@ -632,7 +652,7 @@ func TestCreateRoomDefaults(t *testing.T) {
 
 func TestCreateRoomForwardsRulesetVerbatim(t *testing.T) {
 	env := newTestEnv(t, config.Config{})
-	ruleset := `{"mode":"normal","abilities":true,"reveal_condition":false,"short_time":false,"no_deck_refill":false,"hime_kome_adjust":false}`
+	ruleset := `{"mode":"normal","abilities":true,"reveal_condition":false,"short_time":false,"no_deck_refill":false,"hime_kome_adjust":false,"extension":{"key":42}}`
 
 	res := env.do(http.MethodPost, "/api/v1/rooms", reqOpts{
 		token: env.player.Token,
@@ -675,6 +695,14 @@ func TestCreateRoomValidation(t *testing.T) {
 		"人数高于上限":       `{"name":"周末局","max_players":9}`,
 		"ruleset 不是对象": `{"name":"周末局","ruleset":[1,2]}`,
 		"ruleset 是标量":  `{"name":"周末局","ruleset":"normal"}`,
+		"模式未知":         `{"name":"周末局","ruleset":{"mode":"custom"}}`,
+		"模式类型错误":       `{"name":"周末局","ruleset":{"mode":42}}`,
+		"模式显式为空":       `{"name":"周末局","ruleset":{"mode":null}}`,
+		"能力开关为字符串":     `{"name":"周末局","ruleset":{"abilities":"false"}}`,
+		"公开条件开关为数字":    `{"name":"周末局","ruleset":{"reveal_condition":1}}`,
+		"短时开关为对象":      `{"name":"周末局","ruleset":{"short_time":{}}}`,
+		"禁补牌开关为空":      `{"name":"周末局","ruleset":{"no_deck_refill":null}}`,
+		"变体开关为数组":      `{"name":"周末局","ruleset":{"hime_kome_adjust":[]}}`,
 		"未知字段":         `{"name":"周末局","mode":"normal"}`,
 		"缺少请求体":        ``,
 		"JSON 非法":      `{"name":`,
@@ -818,7 +846,11 @@ func TestRoomStateSinceSeq(t *testing.T) {
 	}
 
 	before := env.rooms.callCount()
-	for _, query := range []string{"?since_seq=abc", "?since_seq=", "?since_seq=1.5", "?since_seq=1&since_seq=2"} {
+	for _, query := range []string{
+		"?since_seq=abc", "?since_seq=", "?since_seq=1.5", "?since_seq=1&since_seq=2",
+		"?since_seq=%zz", "?since_seq=1&since_seq=%", "?since_seq=2;foo=bar",
+		"?since_seq=9223372036854775808",
+	} {
 		res := env.do(http.MethodGet, "/api/v1/rooms/r-1a2b/state"+query, reqOpts{token: env.player.Token})
 		res.requireStatus(t, http.StatusBadRequest)
 		res.requireError(t, api.CodeBadMessage)
@@ -918,7 +950,7 @@ func TestPreflightForAllowlistedOrigin(t *testing.T) {
 	env := newTestEnv(t, config.Config{AllowedOrigins: []string{"http://front.example"}})
 
 	// 预检不带 Authorization：不能被 401 拦下。
-	res := env.do(http.MethodOptions, "/api/v1/rooms", reqOpts{origin: "http://front.example", acrm: http.MethodPost})
+	res := env.do(http.MethodOptions, "/api/v1/rooms/r-1a2b/bots", reqOpts{origin: "http://front.example", acrm: http.MethodPut})
 
 	res.requireStatus(t, http.StatusNoContent)
 	if len(res.body) != 0 {
@@ -928,7 +960,7 @@ func TestPreflightForAllowlistedOrigin(t *testing.T) {
 	if got := header.Get("Access-Control-Allow-Origin"); got != "http://front.example" {
 		t.Fatalf("Access-Control-Allow-Origin = %q", got)
 	}
-	if got := header.Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
+	if got := header.Get("Access-Control-Allow-Methods"); got != "GET, POST, PUT, OPTIONS" {
 		t.Fatalf("Access-Control-Allow-Methods = %q", got)
 	}
 	if got := header.Get("Access-Control-Allow-Headers"); got != "Authorization, Content-Type" {
@@ -936,6 +968,14 @@ func TestPreflightForAllowlistedOrigin(t *testing.T) {
 	}
 	if got := header.Values("Access-Control-Allow-Origin"); len(got) != 1 {
 		t.Fatalf("CORS 头重复：%v", got)
+	}
+
+	res = env.do(http.MethodPut, "/api/v1/rooms/r-1a2b/bots", reqOpts{
+		origin: "http://front.example", token: env.player.Token, body: `{"count":2}`,
+	})
+	res.requireStatus(t, http.StatusOK)
+	if res.header.Get("Access-Control-Allow-Origin") != "http://front.example" || env.rooms.lastBot(t).count != 2 {
+		t.Fatalf("跨域调整 bot 失败：%s", res.body)
 	}
 }
 
@@ -949,8 +989,8 @@ func TestSameOriginAndNoOriginGetNoCORSHeaders(t *testing.T) {
 		if got := res.header.Get("Access-Control-Allow-Origin"); got != "" {
 			t.Fatalf("Origin=%q 时不应有 CORS 头，实际 %q", origin, got)
 		}
-		if got := res.header.Get("Vary"); got != "" {
-			t.Fatalf("Origin=%q 时不应有 Vary，实际 %q", origin, got)
+		if got := res.header.Get("Vary"); got != "Origin" {
+			t.Fatalf("Origin=%q 时 Vary = %q", origin, got)
 		}
 	}
 }
@@ -975,11 +1015,17 @@ func TestRejectedOrigin(t *testing.T) {
 	res.requireStatus(t, http.StatusForbidden)
 	res.requireError(t, api.CodeForbidden)
 
-	// 读请求照常服务，但不写 CORS 头（浏览器侧自行拦截）。
-	res = env.do(http.MethodGet, "/api/v1/version", reqOpts{origin: "http://evil.example"})
-	res.requireStatus(t, http.StatusOK)
-	if got := res.header.Get("Access-Control-Allow-Origin"); got != "" {
-		t.Fatalf("被拒绝的来源不应拿到 CORS 头，实际 %q", got)
+	// 同名主机不能冒用另一种协议，即使是只读请求也不能触达私人状态。
+	for _, origin := range []string{"http://evil.example", "https" + strings.TrimPrefix(env.server.URL, "http"), "null"} {
+		res = env.do(http.MethodGet, "/api/v1/rooms/r-1a2b/state", reqOpts{origin: origin, token: env.player.Token})
+		res.requireStatus(t, http.StatusForbidden)
+		res.requireError(t, api.CodeForbidden)
+		if got := res.header.Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("被拒绝的来源不应拿到 CORS 头，实际 %q", got)
+		}
+	}
+	if got := env.rooms.callCount(); got != 0 {
+		t.Fatalf("被拒绝的来源触达了房间管理器 %d 次", got)
 	}
 }
 
@@ -1033,6 +1079,9 @@ func TestResponsesAndLogsNeverLeakToken(t *testing.T) {
 	for _, path := range []string{"/api/v1/rooms", "/api/v1/rooms/r-1a2b", "/api/v1/rooms/r-1a2b/state"} {
 		res := env.do(http.MethodGet, path, reqOpts{token: player.Token})
 		res.requireStatus(t, http.StatusOK)
+		if got := res.header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s Cache-Control = %q", path, got)
+		}
 		if strings.Contains(string(res.body), player.Token) {
 			t.Fatalf("%s 的响应回显了 token：%s", path, res.body)
 		}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,14 +46,6 @@ func main() {
 	defer func() { _ = logger.Sync() }()
 
 	handler, hub, rooms := build(cfg, logger)
-	// 回合计时：1 秒推进一次；超时由房间层代打合法动作（OPEN-10）。
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	go func() {
-		for range ticker.C {
-			rooms.Tick(time.Now())
-		}
-	}()
 	server := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           handler,
@@ -62,38 +55,53 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	context_, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	logger.Info("server listening", zap.String("addr", cfg.Addr), zap.Strings("allowed_origins", cfg.AllowedOrigins))
+	serveErr := serve(ctx, server, rooms)
+	stop()
 
-	serving := make(chan error, 1)
-	go func() {
-		logger.Info("server listening", zap.String("addr", cfg.Addr), zap.Strings("allowed_origins", cfg.AllowedOrigins))
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serving <- err
-			return
-		}
-		serving <- nil
-	}()
-
-	select {
-	case err := <-serving:
-		if err != nil {
-			logger.Error("server failed", zap.Error(err))
-			os.Exit(1)
-		}
-	case <-context_.Done():
-		logger.Info("shutdown requested")
-		shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		// WebSocket 连接是被 hijack 的，http.Server.Shutdown 不会关闭它们，必须显式排空。
-		if err := hub.Shutdown(shutdownContext); err != nil {
-			logger.Warn("websocket drain did not finish cleanly", zap.Error(err))
-		}
-		if err := server.Shutdown(shutdownContext); err != nil {
-			logger.Warn("http shutdown did not finish cleanly", zap.Error(err))
-		}
-		_ = rooms // 房间只在内存中，没有落盘收尾（docs/server.md）。
+	logger.Info("shutdown requested")
+	drainCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	httpErr, wsErr := shutdown(drainCtx, server, hub, rooms)
+	cancel()
+	if httpErr != nil {
+		logger.Warn("http shutdown did not finish cleanly", zap.Error(httpErr))
 	}
+	if wsErr != nil {
+		logger.Warn("websocket drain did not finish cleanly", zap.Error(wsErr))
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		logger.Error("server failed", zap.Error(serveErr))
+		os.Exit(1)
+	}
+}
+
+// 即使关闭回合计时，也要定期回收房间。循环退出即停止 Tick，不留下阻塞在 ticker.C 的协程。
+func serve(ctx context.Context, server *http.Server, rooms *room.Manager) error {
+	serving := make(chan error, 1)
+	go func() { serving <- server.ListenAndServe() }()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-serving:
+			return err
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			rooms.Tick(time.Now())
+		}
+	}
+}
+
+// 升级后的连接不归 http.Server 管理。两路同时停止接入并共用排空期限。
+func shutdown(ctx context.Context, server *http.Server, hub *ws.Hub, rooms *room.Manager) (httpErr, wsErr error) {
+	var draining sync.WaitGroup
+	draining.Go(func() { httpErr = server.Shutdown(ctx) })
+	draining.Go(func() { wsErr = hub.Shutdown(ctx) })
+	rooms.Close()
+	draining.Wait()
+	return httpErr, wsErr
 }
 
 // build 按依赖顺序装配各层：会话 → 房间 → WebSocket hub → HTTP 路由。
@@ -109,11 +117,16 @@ func main() {
 func build(cfg config.Config, logger *zap.Logger) (http.Handler, *ws.Hub, *room.Manager) {
 	sessions := session.NewStore()
 	engine := tourankicore.New(tourankicore.Options{Logger: logger.Named("core")})
+	turnTimeout := cfg.TurnTimeout
+	if turnTimeout == 0 {
+		// config.Load 已为未设置的环境变量填入默认值；room.New 用负数表示关闭。
+		turnTimeout = -1
+	}
 	rooms := room.New(room.Options{
 		Sessions:        sessions,
 		Core:            engine,
 		Logger:          logger.Named("room"),
-		TurnTimeout:     cfg.TurnTimeout,
+		TurnTimeout:     turnTimeout,
 		TimeoutStrikes:  cfg.TimeoutStrikes,
 		DisconnectGrace: cfg.DisconnectGrace,
 	})

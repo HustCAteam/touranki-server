@@ -41,8 +41,9 @@ type Store struct {
 	byPlayer map[string]Session
 	online   map[string]bool
 
-	// newID 可注入便于测试；默认取随机 id。
-	newID func() string
+	// 凭据生成器可注入，便于测试冲突处理。
+	newID    func() string
+	newToken func() string
 }
 
 // NewStore 构造空会话表。
@@ -52,6 +53,7 @@ func NewStore() *Store {
 		byPlayer: make(map[string]Session),
 		online:   make(map[string]bool),
 		newID:    randomPlayerID,
+		newToken: func() string { return "tk_" + randomHex(16) },
 	}
 }
 
@@ -68,16 +70,26 @@ func (s *Store) Create(name string) (Session, error) {
 	if trimmed == "" || utf8.RuneCountInString(trimmed) > NameMaxRunes {
 		return Session{}, ErrInvalidName
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	created := Session{
-		PlayerID: s.newID(),
-		Token:    "tk_" + randomHex(16),
+		PlayerID: unusedCredential(s.newID, s.byPlayer),
+		Token:    unusedCredential(s.newToken, s.byToken),
 		Name:     trimmed,
 	}
-	s.mu.Lock()
 	s.byToken[created.Token] = created
 	s.byPlayer[created.PlayerID] = created
-	s.mu.Unlock()
 	return created, nil
+}
+
+// unusedCredential 在持有 Store 写锁时只重抽冲突的凭据。
+func unusedCredential(generate func() string, index map[string]Session) string {
+	for {
+		value := generate()
+		if _, exists := index[value]; !exists {
+			return value
+		}
+	}
 }
 
 // Get 按 token 查找会话。

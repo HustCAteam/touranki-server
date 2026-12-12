@@ -27,6 +27,13 @@ type deliveredMessage struct {
 type captureSink struct {
 	mu       sync.Mutex
 	messages []deliveredMessage
+	expired  []string
+}
+
+func (s *captureSink) Expire(playerID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expired = append(s.expired, playerID)
 }
 
 func (s *captureSink) Deliver(playerID string, message api.ServerMessage) {
@@ -37,6 +44,10 @@ func (s *captureSink) Deliver(playerID string, message api.ServerMessage) {
 	s.mu.Lock()
 	s.messages = append(s.messages, deliveredMessage{playerID: playerID, raw: string(encoded), message: message})
 	s.mu.Unlock()
+}
+
+func (s *captureSink) reply(id string) func(api.ServerMessage) bool {
+	return func(msg api.ServerMessage) bool { s.Deliver(id, msg); return true }
 }
 
 func (s *captureSink) window() int {
@@ -265,7 +276,7 @@ func TestActionDistributionInvariants(t *testing.T) {
 		}
 		requestID := "c-" + strconv.Itoa(step)
 		mark := f.sink.window()
-		if apiErr := f.manager.Action(context.Background(), f.roomID, actor, requestID, action); apiErr != nil {
+		if apiErr := f.manager.Action(context.Background(), f.roomID, actor, requestID, action, f.sink.reply(actor)); apiErr != nil {
 			t.Fatalf("action %d (%s): %v", step, actor, apiErr)
 		}
 		delivered := f.sink.since(mark)
@@ -566,6 +577,10 @@ func TestConcessionPublishesFullRosterAndTerminalStateSurvivesReconnect(t *testi
 // 并转成错误（Core 侧确实出现过空指针 panic：create 缺 ruleset，现已修复，但兜底不能少）。
 type panickingEngine struct{}
 
+func (panickingEngine) DeleteGame(context.Context, string) error { panic("core boom") }
+
+func (panickingEngine) HandlePlayer(context.Context, []byte) ([]byte, error) { panic("core boom") }
+
 func (panickingEngine) Handle(context.Context, []byte) ([]byte, error) {
 	panic("core boom")
 }
@@ -577,14 +592,12 @@ func (panickingEngine) LegalActions(string, string) ([]tourankicore.LegalAction,
 // TestCorePanicIsContained 覆盖进程内 Core 发生 panic 时的兜底：Server 必须活着。
 func TestCorePanicIsContained(t *testing.T) {
 	bridge := &coreBridge{core: panickingEngine{}, logger: zap.NewNop()}
-	if _, err := bridge.handle(context.Background(), []byte(`{"protocol":1}`)); err == nil {
+	if _, err := bridge.handle(context.Background(), []byte(`{"protocol":1}`), false); err == nil {
 		t.Fatal("expected the bridge to contain the core panic and return an error")
 	}
 	// 合法动作枚举同样要兜住 panic，并且照样给出可下发的空数组（前端不需要处理 null）。
-	actions, err := bridge.legalActions("g-1", "p-1")
-	if err == nil {
-		t.Fatal("expected the bridge to contain the core panic and return an error")
-	}
+	m := New(Options{Core: panickingEngine{}})
+	actions := m.legalActionsFor(&room{gameID: "g-1", phase: api.PhaseRunning, lastOutcome: outcome{turnPlayer: "p-1"}}, "p-1")
 	if string(actions) != "[]" {
 		t.Errorf("legal actions = %s, want []", actions)
 	}
@@ -598,7 +611,7 @@ func TestCreateWithoutRulesetIsAccepted(t *testing.T) {
 	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
 	bridge := &coreBridge{core: engine, logger: zap.NewNop()}
 	payload := json.RawMessage(`{"protocol":1,"request_id":"r-1","game_id":"g-no-ruleset","action":{"type":"create","players":[{"id":"p-1","name":"A"},{"id":"p-2","name":"B"},{"id":"p-3","name":"C"}],"seed":7}}`)
-	raw, err := bridge.handle(context.Background(), payload)
+	raw, err := bridge.handle(context.Background(), payload, false)
 	if err != nil {
 		t.Fatalf("handle: %v", err)
 	}
@@ -620,7 +633,7 @@ func TestCreateWithoutRulesetIsAccepted(t *testing.T) {
 func TestActionRequiresRunningGame(t *testing.T) {
 	f := newFixture(t, 3, `{"mode":"basic"}`)
 	mark := f.sink.window()
-	if apiErr := f.manager.Action(context.Background(), f.roomID, f.players[0].PlayerID, "c-1", json.RawMessage(`{"type":"move","mode":"dice"}`)); apiErr != nil {
+	if apiErr := f.manager.Action(context.Background(), f.roomID, f.players[0].PlayerID, "c-1", json.RawMessage(`{"type":"move","mode":"dice"}`), f.sink.reply(f.players[0].PlayerID)); apiErr != nil {
 		t.Fatalf("action before start returned a routing error: %v", apiErr)
 	}
 	delivered := f.sink.forPlayer(mark, f.players[0].PlayerID)
@@ -763,7 +776,7 @@ func (f *fixture) playStep(t *testing.T, playerID string) {
 		}
 		action = payload
 	}
-	if apiErr := f.manager.Action(context.Background(), f.roomID, playerID, "c-human", action); apiErr != nil {
+	if apiErr := f.manager.Action(context.Background(), f.roomID, playerID, "c-human", action, f.sink.reply(playerID)); apiErr != nil {
 		t.Fatalf("human action in step %q: %v", view.Turn.Step, apiErr)
 	}
 }
@@ -1053,13 +1066,17 @@ func TestBotsAutomaticallyReturnTurnToHuman(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
+	var next func()
 	manager := New(Options{
 		Sessions:       sessions,
 		Core:           engine,
 		Logger:         zap.NewNop(),
 		BotActionDelay: -1,
+		AfterFunc:      func(_ time.Duration, run func()) func() { next = run; return func() { next = nil } },
 	})
-	manager.SetSink(&captureSink{})
+	t.Cleanup(manager.Close)
+	sink := &captureSink{}
+	manager.SetSink(sink)
 	seed := int64(55)
 	created, apiErr := manager.Create(host.PlayerID, "自动 Bot 房", 3, true, json.RawMessage(`{"mode":"basic"}`), &seed)
 	if apiErr != nil {
@@ -1091,39 +1108,29 @@ func TestBotsAutomaticallyReturnTurnToHuman(t *testing.T) {
 		return view, state.Round
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
 	initialRound := 0
-	for time.Now().Before(deadline) {
+	for range 96 {
 		view, round := read()
-		if view.Room.TurnPlayer == host.PlayerID {
-			initialRound = round
-			break
+		if view.Room.TurnPlayer != host.PlayerID {
+			if next == nil {
+				t.Fatal("Bot 未安排下一步")
+			}
+			action := next
+			next = nil
+			action()
+			continue
 		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	if initialRound == 0 {
-		t.Fatal("Bot 没有把开局行动权交给真人")
-	}
-
-	for step := 0; step < 96 && time.Now().Before(deadline); step++ {
-		view, round := read()
-		if round > initialRound && view.Room.TurnPlayer == host.PlayerID {
+		if initialRound == 0 {
+			initialRound = round
+		} else if round > initialRound {
 			return
 		}
-		if view.Room.TurnPlayer != host.PlayerID {
-			time.Sleep(2 * time.Millisecond)
-			continue
-		}
 		var actions []json.RawMessage
-		if err := json.Unmarshal(view.LegalActions, &actions); err != nil {
+		if err := json.Unmarshal(view.LegalActions, &actions); err != nil || len(actions) == 0 {
+			t.Fatalf("真人未获得合法动作: %s", view.LegalActions)
+		}
+		if err := manager.Action(t.Context(), created.RoomID, host.PlayerID, "human-step", actions[0], sink.reply(host.PlayerID)); err != nil {
 			t.Fatal(err)
-		}
-		if len(actions) == 0 {
-			time.Sleep(2 * time.Millisecond)
-			continue
-		}
-		if apiErr := manager.Action(context.Background(), created.RoomID, host.PlayerID, "human-step", actions[0]); apiErr != nil {
-			t.Fatal(apiErr)
 		}
 	}
 	view, round := read()

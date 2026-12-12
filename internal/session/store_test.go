@@ -49,6 +49,41 @@ func TestCreateIssuesUniqueCredentials(t *testing.T) {
 	}
 }
 
+func TestCreateRetriesOnlyCollidingCredential(t *testing.T) {
+	store := NewStore()
+	sequence := func(values ...string) func() string {
+		return func() string {
+			t.Helper()
+			if len(values) == 0 {
+				t.Fatal("unexpected credential retry")
+			}
+			next := values[0]
+			values = values[1:]
+			return next
+		}
+	}
+	store.newID = sequence("p-1", "p-1", "p-2", "p-3")
+	store.newToken = sequence("tk_1", "tk_2", "tk_1", "tk_2", "tk_3")
+	want := []Session{
+		{PlayerID: "p-1", Token: "tk_1", Name: "灵梦"},
+		{PlayerID: "p-2", Token: "tk_2", Name: "魔理沙"},
+		{PlayerID: "p-3", Token: "tk_3", Name: "早苗"},
+	}
+	for _, sess := range want {
+		if got, err := store.Create(sess.Name); err != nil || got != sess {
+			t.Fatalf("Create(%q) = %+v, %v; want %+v", sess.Name, got, err, sess)
+		}
+	}
+	for _, sess := range want {
+		if got, ok := store.Get(sess.Token); !ok || got != sess {
+			t.Errorf("Get(%q) = %+v, %v; want %+v", sess.Token, got, ok, sess)
+		}
+		if got, ok := store.Lookup(sess.PlayerID); !ok || got != sess {
+			t.Errorf("Lookup(%q) = %+v, %v; want %+v", sess.PlayerID, got, ok, sess)
+		}
+	}
+}
+
 func TestGetAndLookupResolveTheSameSession(t *testing.T) {
 	store := NewStore()
 	created, err := store.Create("紫控")

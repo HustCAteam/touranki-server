@@ -24,11 +24,22 @@ import (
 // 并按收件人给出不同的合法动作列表。
 //
 // 用途：真实 Core 的按收件人枚举由 Core 自己的测试覆盖；这里验证 Server 的接线 ——
-// 每个收件人各问一次、写进自己那条消息、waiting_for 取 pending.player。
+// 只为当前回答者提供候选动作、waiting_for 取 pending.player。
 type pendingCore struct {
 	mu     sync.Mutex
 	actors []string // create 请求里的玩家 id
-	asked  []string // 收到合法动作查询的收件人，按调用顺序
+	seq    int64
+}
+
+func (c *pendingCore) DeleteGame(context.Context, string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.actors = nil
+	return nil
+}
+
+func (c *pendingCore) HandlePlayer(ctx context.Context, req []byte) ([]byte, error) {
+	return c.Handle(ctx, req)
 }
 
 func (c *pendingCore) Handle(_ context.Context, req []byte) ([]byte, error) {
@@ -53,19 +64,22 @@ func (c *pendingCore) Handle(_ context.Context, req []byte) ([]byte, error) {
 			c.actors = append(c.actors, player.ID)
 		}
 	}
+	if parsed.Action.Type != "state" {
+		c.seq++
+	}
+	seq := c.seq
 	state, pending := c.stateLocked(), c.pendingLocked()
 	c.mu.Unlock()
 
 	return []byte(fmt.Sprintf(
-		`{"protocol":1,"request_id":%q,"game_id":%q,"seq":2,"ok":true,"state":%s,"pending":%s,"events":[]}`,
-		parsed.RequestID, parsed.GameID, state, pending)), nil
+		`{"protocol":1,"request_id":%q,"game_id":%q,"seq":%d,"ok":true,"state":%s,"pending":%s,"events":[]}`,
+		parsed.RequestID, parsed.GameID, seq, state, pending)), nil
 }
 
 // LegalActions 只给询问归属者候选动作（其他玩家此刻只能等待）。
 func (c *pendingCore) LegalActions(_, playerID string) ([]tourankicore.LegalAction, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.asked = append(c.asked, playerID)
 
 	if playerID != c.owner() {
 		return nil, nil
@@ -82,13 +96,6 @@ func (c *pendingCore) owner() string {
 		return ""
 	}
 	return c.actors[1]
-}
-
-// askedPlayers 返回收到过合法动作查询的收件人。
-func (c *pendingCore) askedPlayers() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]string(nil), c.asked...)
 }
 
 // stateLocked 组装一份「进行中」的状态（调用方需持有锁）。
@@ -183,9 +190,8 @@ func TestStateMessageCarriesPerRecipientLegalActions(t *testing.T) {
 	owner := players[1].PlayerID
 
 	mark := sink.window()
-	before := len(core.askedPlayers())
 	respond := json.RawMessage(`{"type":"respond","prompt_id":"pr-2","value":true}`)
-	if apiErr := manager.Action(context.Background(), roomID, owner, "c-legal", respond); apiErr != nil {
+	if apiErr := manager.Action(context.Background(), roomID, owner, "c-legal", respond, sink.reply(owner)); apiErr != nil {
 		t.Fatalf("action: %v", apiErr)
 	}
 
@@ -223,20 +229,6 @@ func TestStateMessageCarriesPerRecipientLegalActions(t *testing.T) {
 		seen[player.PlayerID] = string(message.LegalActions)
 	}
 
-	// 按收件人算：每个成员各问一次，不同收件人拿到的列表不同。
-	asked := core.askedPlayers()[before:]
-	if len(asked) != len(players) {
-		t.Errorf("合法动作查询 %d 次, want %d（每个收件人各一次）", len(asked), len(players))
-	}
-	queried := make(map[string]bool, len(asked))
-	for _, id := range asked {
-		queried[id] = true
-	}
-	for _, player := range players {
-		if !queried[player.PlayerID] {
-			t.Errorf("%s 没有拿到按自己算的 legal_actions", player.PlayerID)
-		}
-	}
 	if seen[owner] == seen[players[0].PlayerID] {
 		t.Errorf("legal_actions 必须随收件人不同而不同，实际两者都是 %s", seen[owner])
 	}

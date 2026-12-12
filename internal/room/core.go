@@ -23,10 +23,11 @@ import (
 // 兜底路径（Core 是进程内库，它崩就是 Server 崩）。生产路径传 *tourankicore.Core。
 type coreEngine interface {
 	Handle(ctx context.Context, req []byte) ([]byte, error)
+	HandlePlayer(ctx context.Context, req []byte) ([]byte, error)
+	DeleteGame(ctx context.Context, gameID string) error
 	// LegalActions 返回某玩家此刻可以合法提交的全部 action（../touranki-core/docs/engine.md）。
 	//
-	// 注意事项：它是 Server「不复制规则」的抓手 —— 前端只按这份列表提供操作，
-	// 因此这里按收件人逐个调用，不做跨玩家合并。
+	// 当前窗口仅为行动者查询，其他人不能共用该列表。
 	LegalActions(gameID, playerID string) ([]tourankicore.LegalAction, error)
 }
 
@@ -78,10 +79,10 @@ type coreResponse struct {
 // coreView 是 Core 的「一名玩家的自包含视图」（../touranki-core/docs/engine.md）。
 //
 // 注意事项：对外协议里的 private 是这里的 Private 部分，而不是整个视图对象；
-// Public 与顶层 state 相同，因此 Server 不需要转发它（docs/server.md）。
+// EventOverrides 按本批原始事件下标替换，不能整表转发。
 type coreView struct {
-	Public  json.RawMessage `json:"public"`
-	Private json.RawMessage `json:"private"`
+	Private        json.RawMessage         `json:"private"`
+	EventOverrides map[int]json.RawMessage `json:"event_overrides,omitempty"`
 }
 
 // outcome 是一次 Core 调用的结果摘要，供分发使用。
@@ -97,11 +98,9 @@ type outcome struct {
 	pendingTo string
 	events    []coreEvent
 	// finished 表示本次结果让对局结束。
-	finished bool
-	// turnPlayer / turnStep / round 是计时与 Bot 调度所需的最小公开投影。
+	finished   bool
 	turnPlayer string
-	turnStep   string
-	round      int
+	promptID   string
 }
 
 // coreEvent 保留事件原文，只解析分发所需的可见性字段（docs/server.md）。
@@ -126,13 +125,16 @@ func (b *coreBridge) call(ctx context.Context, request coreRequest) (outcome, er
 	if err != nil {
 		return outcome{}, fmt.Errorf("room: marshal core request: %w", err)
 	}
-	raw, err := b.handle(ctx, payload)
+	raw, err := b.handle(ctx, payload, request.From != "")
 	if err != nil {
 		return outcome{}, err
 	}
 	var parsed coreResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return outcome{}, fmt.Errorf("room: decode core response: %w", err)
+	}
+	if !parsed.OK && parsed.Error == nil || parsed.OK && isJSONNull(parsed.State) {
+		return outcome{}, fmt.Errorf("room: incomplete core response")
 	}
 	return buildOutcome(parsed)
 }
@@ -141,50 +143,34 @@ func (b *coreBridge) call(ctx context.Context, request coreRequest) (outcome, er
 //
 // 注意事项：Core 是进程内库调用，它的一次 panic 会带走整个 Server；这里必须
 // recover 并转成 INTERNAL，而不是让进程退出。
-func (b *coreBridge) handle(ctx context.Context, payload []byte) (raw []byte, err error) {
+func (b *coreBridge) handle(ctx context.Context, payload []byte, player bool) (raw []byte, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			b.logger.Error("core panicked", zap.Any("panic", recovered))
-			err = fmt.Errorf("room: core panicked: %v", recovered)
+			b.logger.Error("core panicked")
+			err = fmt.Errorf("room: core panicked")
 		}
 	}()
+	if player {
+		return b.core.HandlePlayer(ctx, payload)
+	}
 	return b.core.Handle(ctx, payload)
 }
 
-// legalActions 枚举某收件人此刻可以合法提交的全部 action，并编码成可直接下发的 JSON 数组。
-//
-// 参数：
-//   - gameID string：对局 id。
-//   - playerID string：收件玩家 id。
-//
-// 返回值：
-//   - json.RawMessage：合法动作数组；枚举失败（对局不存在 / Core panic）时为空数组，
-//     派发状态消息不因为这一项失败而中断。
-//   - error：枚举失败的原因，供调用方记日志。
-//
-// 注意事项：与 handle 一样兜住 panic —— Core 是进程内库，它的一次 panic 会带走整个 Server。
-func (b *coreBridge) legalActions(gameID, playerID string) (json.RawMessage, error) {
-	actions, err := b.legal(gameID, playerID)
-	if err != nil {
-		return legalActionsEmpty, err
-	}
-	if len(actions) == 0 {
-		return legalActionsEmpty, nil
-	}
-
-	encoded, err := json.Marshal(actions)
-	if err != nil {
-		return legalActionsEmpty, fmt.Errorf("room: marshal legal actions: %w", err)
-	}
-	return encoded, nil
+func (b *coreBridge) deleteGame(ctx context.Context, id string) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("room: core panicked deleting game")
+		}
+	}()
+	return b.core.DeleteGame(ctx, id)
 }
 
 // legal 调用 Core 的合法动作枚举并把 panic 转成错误。
 func (b *coreBridge) legal(gameID, playerID string) (actions []tourankicore.LegalAction, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			b.logger.Error("core panicked", zap.Any("panic", recovered))
-			err = fmt.Errorf("room: core panicked: %v", recovered)
+			b.logger.Error("core panicked")
+			err = fmt.Errorf("room: core panicked")
 		}
 	}()
 	return b.core.LegalActions(gameID, playerID)
@@ -206,14 +192,17 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 		result.pending = nil
 	} else {
 		var pending struct {
-			Player string `json:"player"`
+			Player   string `json:"player"`
+			PromptID string `json:"prompt_id"`
 		}
 		if err := json.Unmarshal(parsed.Pending, &pending); err != nil {
 			return outcome{}, fmt.Errorf("room: decode pending: %w", err)
 		}
 		result.pendingTo = pending.Player
+		result.promptID = pending.PromptID
 	}
-	for _, raw := range parsed.Events {
+	result.events = make([]coreEvent, len(parsed.Events))
+	for index, raw := range parsed.Events {
 		var header struct {
 			Seq        int64    `json:"seq"`
 			Visibility string   `json:"visibility"`
@@ -222,21 +211,19 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 		if err := json.Unmarshal(raw, &header); err != nil {
 			return outcome{}, fmt.Errorf("room: decode event: %w", err)
 		}
-		result.events = append(result.events, coreEvent{
+		result.events[index] = coreEvent{
 			seq:        header.Seq,
 			visibility: header.Visibility,
 			to:         header.To,
 			raw:        raw,
-		})
+		}
 	}
 	if !isJSONNull(parsed.State) {
 		var state struct {
 			Phase  string          `json:"phase"`
 			Result json.RawMessage `json:"result"`
-			Round  int             `json:"round"`
 			Turn   struct {
 				Player string `json:"player"`
-				Step   string `json:"step"`
 			} `json:"turn"`
 		}
 		if err := json.Unmarshal(parsed.State, &state); err != nil {
@@ -244,8 +231,6 @@ func buildOutcome(parsed coreResponse) (outcome, error) {
 		}
 		result.finished = state.Phase == "finished" || !isJSONNull(state.Result)
 		result.turnPlayer = state.Turn.Player
-		result.turnStep = state.Turn.Step
-		result.round = state.Round
 	}
 	return result, nil
 }

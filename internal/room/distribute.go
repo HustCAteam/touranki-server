@@ -114,16 +114,19 @@ func pendingFor(o outcome, playerID string) json.RawMessage {
 	return o.pending
 }
 
-// eventsFor 过滤收件人可见且不早于 minSeq 的事件，保留 Core 原始顺序与字段。
+// eventsFor 先按原事件判断可见性，再用过滤前的批次下标取收件人专属版本。
 func eventsFor(o outcome, playerID string, minSeq int64) json.RawMessage {
+	overrides := o.views[playerID].EventOverrides
 	var kept [][]byte
-	for _, event := range o.events {
-		if event.seq < minSeq {
+	for index, event := range o.events {
+		if event.seq < minSeq || (event.visibility != "public" && !contains(event.to, playerID)) {
 			continue
 		}
-		if event.visibility == "public" || contains(event.to, playerID) {
-			kept = append(kept, event.raw)
+		raw := event.raw
+		if override, ok := overrides[index]; ok {
+			raw = override
 		}
+		kept = append(kept, raw)
 	}
 	if len(kept) == 0 {
 		return nil

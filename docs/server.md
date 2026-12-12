@@ -17,7 +17,7 @@ Server 负责：
 - WebSocket 鉴权、心跳、单连接替换与增量补齐；
 - 同一对局串行调用 Core；
 - 按接收者拆分公开状态、私有视图、询问和事件；
-- 回合超时、掉线宽限与自动托管。
+- 房间到期回收、Bot 行动、真人超时托管与掉线宽限。
 
 Server 不负责：
 
@@ -48,10 +48,16 @@ curl http://127.0.0.1:8080/healthz
 | `TOURANKI_ADDR` | `:8080` | 监听地址 |
 | `TOURANKI_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 | `TOURANKI_LOG_FORMAT` | `json` | `json` / `console` |
-| `TOURANKI_ALLOWED_ORIGINS` | 空 | CORS 白名单，逗号分隔；空值只允许同源 |
-| `TOURANKI_TURN_TIMEOUT` | `60s` | 回合时限；`0` 关闭 |
+| `TOURANKI_ALLOWED_ORIGINS` | 空 | REST 与 WebSocket 共用的跨源白名单，逗号分隔 |
+| `TOURANKI_TURN_TIMEOUT` | `60s` | 真人每次行动的时限；`0` 关闭真人计时，不关闭 Bot 或房间到期回收 |
 | `TOURANKI_TIMEOUT_STRIKES` | `3` | 连续超时多少个自己的回合后认输 |
-| `TOURANKI_DISCONNECT_GRACE` | `120s` | 行动者断线宽限 |
+| `TOURANKI_DISCONNECT_GRACE` | `120s` | 启用真人计时时，行动者的断线宽限 |
+
+### 浏览器来源与反向代理
+
+REST 和 WebSocket 握手按同一规则检查 `Origin`。同源以服务端实际收到的 TLS 状态、`Host` 和端口为准（HTTP 默认 80、HTTPS 默认 443），不采信转发头。不同源时必须匹配白名单中的完整来源，如 `https://touranki.1037.games`，不支持通配符。**若代理终止 TLS、以 HTTP 连接后端，即使浏览器访问同一站点，也要显式配置外部 HTTPS 来源。**
+
+缺少 `Origin` 的非浏览器请求仍可访问，但不能绕过身份验证。非法、重复或未获准的来源返回 `403 FORBIDDEN`，WebSocket 不升级。已知路径的合法浏览器 `OPTIONS` 预检无需 token，返回 `204`，允许 `GET, POST, PUT, OPTIONS` 及 `Authorization, Content-Type`。响应带 `Vary: Origin`；创建会话和受保护的 REST 响应带 `Cache-Control: no-store`。
 
 ## 生产部署
 
@@ -155,7 +161,9 @@ Portainer 保留自签名证书，浏览器会显示证书警告；首次登录�
 { "ok": false, "error": { "code": "ROOM_NOT_FOUND", "message": "..." } }
 ```
 
-除存活探针、创建会话和版本查询外，REST 请求携带（WebSocket 使用下述首条 `auth` 消息）：
+未知路径返回 `404`，已知路径不支持的方法返回 `405` 并带 `Allow`；两者都使用上面的 JSON 错误信封。`/healthz` 成功时直接返回 `{"status":"ok"}`。
+
+除存活探针、创建会话、版本查询和浏览器预检外，REST 请求携带（WebSocket 使用下述首条 `auth` 消息）：
 
 ```http
 Authorization: Bearer <token>
@@ -165,34 +173,56 @@ Authorization: Bearer <token>
 | --- | --- | --- |
 | `GET` | `/healthz` | 存活探针 |
 | `GET` | `/api/v1/version` | 协议版本 |
-| `POST` | `/api/v1/sessions` | 创建游客会话 |
+| `POST` | `/api/v1/sessions` | 以 `{"name":"玩家名"}` 创建游客会话，名称 1～24 个字符 |
 | `GET` | `/api/v1/rooms` | 列出等待中的公开房间 |
-| `POST` | `/api/v1/rooms` | 创建房间 |
-| `GET` | `/api/v1/rooms/{id}` | 房间快照 |
+| `POST` | `/api/v1/rooms` | 创建房间并以房主身份加入 |
+| `GET` | `/api/v1/rooms/{id}` | 查房间快照，不含个人对局视图 |
 | `POST` | `/api/v1/rooms/{id}/join` | 加入房间 |
-| `POST` | `/api/v1/rooms/{id}/ready` | 设置准备状态 |
+| `POST` | `/api/v1/rooms/{id}/ready` | 以 `{"ready":true}` 或 `{"ready":false}` 设置本人的准备状态 |
+| `PUT` | `/api/v1/rooms/{id}/bots` | 仅房主可在开局前设置 Bot 总数，如 `{"count":2}`；不是增加两名 |
 | `POST` | `/api/v1/rooms/{id}/leave` | 原子解除成员关系；离席后同一会话可创建／加入别的房间 |
 | `POST` | `/api/v1/rooms/{id}/start` | 房主开始对局 |
-| `GET` | `/api/v1/rooms/{id}/state?since_seq=N` | 获取状态并补齐事件 |
+| `GET` | `/api/v1/rooms/{id}/state?since_seq=N` | 仅当前成员可查，返回房间快照和本人视图；游标可省略 |
 | `WS` | `/api/v1/ws` | 实时状态与动作通道 |
 
-房间阶段只有 `waiting`、`running`、`finished`。开局要求 3～8 名玩家且全员准备。
+### 建房与种子
+
+`POST /api/v1/rooms` 最小请求为 `{"name":"房间名"}`。房间名为 1～32 个字符，`max_players` 默认 8（可选 3～8），`is_public` 默认 `true`。`ruleset` 省略或为 `null` 时使用默认规则；传对象时按 Core 建局规则检查模式和已知字段类型，保留未知扩展。非法规则返回 `400 BAD_MESSAGE`。
+
+- **一般对局**：省略 `seed` 或传 `null`，房间快照中 `seeded:false`。Core 使用私密随机源，`game_created` 不再下发 `data.seed`，也不能从状态或补发事件取得随机流。
+- **可复现对局**：`seed` 传有符号 64 位 JSON 整数，包括 `0` 和负数。快照只标记 `seeded:true`，不回显数值。手填种子可复现，牌序和骰子可预测。需要复盘时请自行记录种子、Core 版本、规则、座位和完整操作序列。
+
+### 房间阶段与到期
+
+同一会话同时只能加入一个房间。开局要求 3～8 名玩家且全员准备，Bot 自动准备并视为在线。房间快照的 `expires_at` 是当前阶段的绝对截止时间（RFC 3339），与单次行动的 `turn_deadline` 无关；游客会话的 `expires_at` 仍为 `null`。
+
+| `phase` | 截止时间 | 含义 |
+| --- | --- | --- |
+| `waiting` | `created_at` + 24 小时 | 必须在截止前成功开局；仅发出开局请求不能延长等待期 |
+| `running` | `started_at` + 24 小时 | 即使对局仍活跃，到点也回收 |
+| `finished` | `finished_at` + 24 小时 | 规则胜负或超时、掉线认输后保留只读结算 |
+
+到达截止时间即失效，无需等待下一次定时清理。加入、动作、心跳、掉线和重连均不续期。过期不会产生第四种阶段，也不会判胜、认输或公开身份。房间从列表消失，按 ID 查询返回 `404 ROOM_NOT_FOUND`，无房时提交 WebSocket `action` 或 `sync` 返回 `NOT_IN_ROOM`。旧连接的处理见下文。
+
+主动离席立即解除成员关系，同一会话可另建或加入房间，连接和凭证仍可用。开局后若还有真人，原对局保留离席者的历史席位，但离席者不再接收该房间的消息。**最后一名真人主动离开任何阶段的房间，立即回收房间和对局**，即使还有 Bot 或结算未满 24 小时。仅断线不算离席。
 
 ## WebSocket
 
-连接后 5 秒内发送第一条消息：
+连接后 5 秒内用 JSON 文本发送第一条消息：
 
 ```json
 { "type": "auth", "token": "tk_..." }
 ```
+
+鉴权成功后第一帧为 `welcome`。同一玩家只保留一个实时连接，新连接替换旧连接；若仍在房间内，自动订阅并取得当前状态。默认 90 秒没有客户端消息会断开，客户端可定期发送应用层 `ping`。
 
 客户端消息：
 
 | `type` | 字段 | 作用 |
 | --- | --- | --- |
 | `auth` | `token` | 鉴权并自动订阅所在房间 |
-| `action` | `request_id`, `action` | 原样提交 Core 动作 |
-| `sync` | `since_seq?` | 获取全量状态并补齐较新的事件 |
+| `action` | `request_id`, `action` | 提交本人的玩家动作 |
+| `sync` | `since_seq?` | 获取全量状态；有游标时补齐较新的可见事件 |
 | `ping` | `ts?` | 心跳 |
 
 服务端消息：
@@ -203,33 +233,62 @@ Authorization: Bearer <token>
 | `room` | 房间整体快照 |
 | `state` | 当前玩家可见的状态、私有数据、询问和合法动作；实时动作附带同序号的 `events`，与状态原子发送 |
 | `events` | `sync` 回补的可见历史增量，仅用于日志，不是实时演出帧 |
-| `response` | 动作接收结果 |
-| `error` | 连接级错误 |
-| `pong` | 心跳回应 |
+| `response` | 动作回执，含 `request_id`、`ok`，失败时带 `error` |
+| `error` | 请求路由或同步错误，有 `request_id` 时原样带回 |
+| `pong` | 心跳回应，原样回显 `ts` |
 
-前端只渲染 `legal_actions` 并原样回发，不应复制 Core 规则。
-实时分发过滤掉 Core 响应中的旧序号事件，避免客户端在后续动作中重播开局／旧回合。`GET state` 与 `sync` 仍按请求的历史范围回补。
+### 提交与回执
+
+只有 `running` 房间中的当前真人成员能从自己的有效连接提交动作。`action.type` 只接受 `move`、`area`、`attack`、`play_card`、`ability`、`reveal`、`respond`、`pass`。房间、对局和身份由服务端确定；玩家动作不得调用 `create`、`start`、`state`、`abort`，也不得指定 `viewer` 或 `since_seq`。
+
+前端从最新的 `legal_actions` 选择并原样回发，保留 `attack_all`、嵌套 `params`、`prompt_id` 以及 `false`、`0` 等有效值。其他席位、开局前和终局的合法集为 `[]`。有询问时只有被询问者能按当前窗口回答、放弃或在允许时亮牌。
+
+动作回执只发给原连接，不转发给替换它的新连接。接受时先 `response` 后相应 `state`；业务拒绝返回 `response`（`ok:false`），不推进局面、不重置超时。请求未能路由到房间时只回一次 `error`。连接中断导致结果不明时先同步状态，不要盲目重发。
+
+### 历史补齐
+
+`GET /api/v1/rooms/{id}/state` 和 WebSocket `sync` 均返回当前完整视图。省略 `since_seq` 时只要快照，不补历史；指定时按原顺序补齐所有 `seq > since_seq` 的可见事件。`0` 不含序号 0，`-1` 包含序号 0。HTTP 游标须为单个十进制 `int64`，空值、重复、溢出或查询串转义错误返回 `400 BAD_MESSAGE`。
+
+REST 将增量放在 `data.events`。WebSocket 先发 `state`，有可见增量再单独发 `events`，两者之间不会插入更新的房间推送。实时动作的事件则随同一次 `state` 发送，不重复旧事件。**同一 `seq` 可有多条事件**，应处理完整批次后再推进游标，不要按 `seq` 只留一条。
+
+### 连接关闭
+
+| 关闭码 | 含义 |
+| --- | --- |
+| `4001` | 首条鉴权失败或超时 |
+| `4002` | 消息不合法、被新连接替换或出站队列已满 |
+| `4008` | 心跳超时 |
+| `4009 ROOM_EXPIRED` | 房间到期，仅关闭当时绑定的成员连接；游客 token 仍有效 |
+
+收到 `4009` 不要清除会话。可用原 token 重新鉴权，收到 `welcome` 后查询旧房若为 `404 ROOM_NOT_FOUND`，清除旧房记录并返回大厅。旧版 Web 对非 `4001` 自动重连的流程仍适用。
 
 ## 隐私边界
 
 Core 的广播响应包含多个玩家视图；Server 必须在发送前拆分：
 
-- `state` 在进行中可广播但不含隐藏身份；终局重新查询 Core 的公开终局状态，向所有玩家公布全员角色简报，不公开胜利条件、能力或私有记忆；
-- `views[player].private` 只发给对应玩家；
-- `pending.context` 与 `pending.private_info` 只发给 `pending.player`；
-- 私有事件只发给 `events[].to`；
-- `GET state` 与 `sync` 也必须执行相同过滤，终局的 `legal_actions` 恒为 `[]`。
+- 进行中的公开 `state` 不含隐藏身份。规则终局及认输结算公开全员角色简报和 HP，不公开他人的胜利条件、能力状态或私有记忆。
+- `private` 只发给本人。完整 `pending`（包括题面、选项、`context`、`private_info`）只发给回答者；其他人只见 `waiting_for` 指明回答者，`pending` 为 `null`。终局不再提供询问。
+- 私有事件只发给 `events[].to`。命莲寺 `klein_resolved` 的宣言只出现一次，公开保留 `player`、`direction`，只有递卡人与收卡人能看到 `card_id`。Server 按收件人选取事件版本，不下发 Core 的 `views` 或 `event_overrides`。由「南无三」获知身份的只有递卡人，不等于角色公开。
+- 实时推送、`GET state`、`sync` 和终局回放使用相同的私有信息与事件过滤规则。
 
 任何新增消息路径都必须经过相同分发边界。
 
 ## 超时与掉线
 
-- 在线行动者超时后，Server 从 Core 提供的合法动作中选择保守动作；
-- 同一回合内多次托管只记一次超时；玩家成功操作后清零；
-- 到达 `TOURANKI_TIMEOUT_STRIKES` 后认输；
-- 行动者断线时暂停计时，宽限耗尽后按掉线认输；
-- Server 的认输结果写入房间，Core 的规则胜负状态不被伪造。
-- 玩家主动离开进行中或已结束的房间时，Server 立即删除当前成员关系与 `byPlayer` 映射；Core 内的历史席位继续结算，但房间成员列表不再保留该玩家，玩家可立即创建或加入其他房间。
+房间的 `turn_player` 指**当前行动者**：有询问时为回答者，否则是回合拥有者。每次成功推进后重新确定行动者。启用真人计时且行动者为在线真人时，`turn_deadline` 给出本次行动截止时间（RFC 3339）；断线冻结剩余时长并隐藏该字段，宽限内重连恢复剩余时长，不重新发满时限。宽限耗尽按掉线认输。
+
+- **Bot** 只根据本席可见的信息、记忆和合法动作逐步决策，按自身胜利目标行动，不记真人超时次数。
+- **真人超时** 使用独立的保守策略，能安全跳过则跳过，保命询问优先自救。枚举失败、没有合法动作或候选全部被拒绝均不记罚。
+- 成功托管按操作前的回合归属计罚。每个自己的回合最多一次，额外回合独立计数；开局询问和他人回合的询问不计罚。本人成功操作后清零，连续达到 `TOURANKI_TIMEOUT_STRIKES` 次则认输。
+- 同一步产生规则胜负时优先采用 Core 的 `state.result`。Server 判定的认输写在 `room.result`，`reason` 为 `conceded`，`cause` 为 `timeout` 或 `disconnect`，`conceder` 为认输者。即使底层 `state` 仍显示进行中，`room.phase: "finished"` 也表示房间已只读。
+
+## v1 兼容与迁移
+
+`frontend_protocol` 和 `core_protocol` 仍为 `1`。REST 路径与方法、WebSocket 消息类型、三种 `phase`、`response` → `state` 和 `sync` → `state` + 可选 `events` 的次序不变。`legal_actions`、`pending`、`attack_all` 和 `seed` 保持原类型；房间快照新增 `expires_at`、`seeded`，新增关闭码 `4009`。
+
+- **配套更新 Web**：旧版即便输入框为空也会提交数值种子，服务端无法与手填写入区分，仍按可预测局处理。新版留空应省略 `seed`，不要依赖 `game_created.data.seed` 复盘。
+- **按版本回放**：角色抽样修复会改变同一种子在旧剧本中的发牌，旧回放使用原 Core。运行中的旧对局不跨版本热载；攻击结算从一次触发布尔值改为按实际命中人数计数，这不是新增网络字段。
+- **按本人视图操作**：暗置鵺不能直接使用恨弓，须先合法亮牌；核反应只可在真实投骰后按询问选择，不可自行提交骰面。小数或非法骰面、越权动作或视角、终局动作均会被拒绝。不要依赖他人的询问正文或非当事人的命莲寺卡号。
 
 ## 验证
 
@@ -255,8 +314,7 @@ internal/ws/          实时连接与消息投递
 
 - `go.mod` 通过 `replace touranki-core => ../touranki-core` 使用相邻 Core；只检出 Server 不能独立构建。
 - 默认使用进程内会话、房间与 Core 存储，没有持久化或跨进程共享；重启会丢失会话和对局。
-- 目前使用游客 token，没有账号登录与 token 自动过期；`expires_at` 为 `null`。token 就是身份，不能放进 URL 或日志，也不能泄露给其他玩家。
-- 默认只允许同源浏览器请求；直连其他来源时须配置 `TOURANKI_ALLOWED_ORIGINS`，同时约束 REST CORS 和 WebSocket 握手。无 Origin 的非浏览器请求不受该白名单限制。
+- 目前使用游客 token，没有账号登录与 token 自动过期。token 就是身份，不能放进 URL 或日志，也不能泄露给其他玩家。
 - 默认监听明文 HTTP；公网部署应由反向代理提供 HTTPS/WSS。
 - Core 的审判员规则与未审核内容限制同样适用，见 [Core 引擎说明](https://github.com/HustCAteam/touranki-core/blob/go_dev_core/docs/engine.md)。
 

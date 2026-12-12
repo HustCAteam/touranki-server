@@ -124,6 +124,8 @@ type Room struct {
 	Ruleset      json.RawMessage `json:"ruleset"`
 	GameID       *string         `json:"game_id"`
 	CreatedAt    time.Time       `json:"created_at"`
+	ExpiresAt    time.Time       `json:"expires_at"`
+	Seeded       bool            `json:"seeded"`
 	StartedAt    *time.Time      `json:"started_at"`
 	FinishedAt   *time.Time      `json:"finished_at"`
 	// TurnPlayer 是当前需要行动的人（有 pending 时是待回应的玩家，否则是当前回合玩家）。
@@ -245,4 +247,5 @@ const (
 	CloseUnauthorized  = 4001
 	CloseBadMessage    = 4002
 	CloseHeartbeatMiss = 4008
+	CloseRoomExpired   = 4009
 )

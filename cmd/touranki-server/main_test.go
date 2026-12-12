@@ -18,6 +18,7 @@ import (
 
 	"touranki-server/internal/api"
 	"touranki-server/internal/config"
+	"touranki-server/internal/room"
 )
 
 // 本文件是端到端验收：真 HTTP + 真 WebSocket + 真 Core，走完「开会话 → 建房 → 开局 →
@@ -25,17 +26,31 @@ import (
 
 const e2eTimeout = 15 * time.Second
 
+func testServer(t *testing.T, cfg config.Config) (string, *room.Manager) {
+	t.Helper()
+	handler, hub, rooms := build(cfg, zap.NewNop())
+	server := httptest.NewServer(handler)
+	t.Cleanup(func() {
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+		defer cancel()
+		if httpErr, wsErr := shutdown(ctx, server.Config, hub, rooms); httpErr != nil || wsErr != nil {
+			t.Errorf("shutdown failed: http=%v websocket=%v", httpErr, wsErr)
+		}
+	})
+	return server.URL, rooms
+}
+
 type testClient struct {
 	t     *testing.T
 	base  string
 	token string
 	id    string
-	name  string
 }
 
 func newTestClient(t *testing.T, base, name string) *testClient {
 	t.Helper()
-	client := &testClient{t: t, base: base, name: name}
+	client := &testClient{t: t, base: base}
 	var payload struct {
 		OK   bool `json:"ok"`
 		Data struct {
@@ -52,7 +67,7 @@ func newTestClient(t *testing.T, base, name string) *testClient {
 	return client
 }
 
-// do 发起一次 REST 调用，要求状态码匹配并把 data 解进 out。
+// do 发起一次 REST 调用，要求状态码匹配并把响应信封解进 out。
 func (c *testClient) do(method, path, token string, body any, out any, wantStatus int) {
 	c.t.Helper()
 	var reader io.Reader
@@ -96,58 +111,30 @@ type roomPayload struct {
 	Data api.Room `json:"data"`
 }
 
-// wsClient 是一个已鉴权的实时连接。
-//
-// 注意事项：coder/websocket 的 Read 在被 context 取消时会关闭底层连接，因此测试里
-// 不能用「短超时 Read」轮询消息 —— 只能由一个读取协程持续 Read，再把消息放进队列供
-// 断言消费。
 type wsClient struct {
 	t    *testing.T
 	conn *websocket.Conn
 	ctx  context.Context
-	in   chan api.ServerMessage
 }
 
-func dialWS(t *testing.T, base, token string) *wsClient {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
-	t.Cleanup(cancel)
-	url := "ws" + strings.TrimPrefix(base, "http") + "/api/v1/ws"
+func (c *testClient) dialWS() *wsClient {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(c.t.Context(), e2eTimeout)
+	c.t.Cleanup(cancel)
+	url := "ws" + strings.TrimPrefix(c.base, "http") + "/api/v1/ws"
 	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
+		c.t.Fatalf("dial websocket: %v", err)
 	}
-	t.Cleanup(func() { _ = conn.CloseNow() })
+	c.t.Cleanup(func() { _ = conn.CloseNow() })
 
-	client := &wsClient{t: t, conn: conn, ctx: ctx, in: make(chan api.ServerMessage, 64)}
-	go client.readLoop()
-	client.send(map[string]any{"type": api.MsgAuth, "token": token})
-
+	client := &wsClient{t: c.t, conn: conn, ctx: ctx}
+	client.send(map[string]any{"type": api.MsgAuth, "token": c.token})
 	welcome := client.expect(api.MsgWelcome)
-	if welcome.FrontendProtocol != api.FrontendProtocol {
-		t.Fatalf("welcome carries frontend_protocol %d, want %d", welcome.FrontendProtocol, api.FrontendProtocol)
+	if welcome.FrontendProtocol != api.FrontendProtocol || welcome.PlayerID != c.id {
+		c.t.Fatalf("unexpected welcome for %s: %+v", c.id, welcome)
 	}
 	return client
-}
-
-// readLoop 是这条连接唯一的读取协程。
-func (c *wsClient) readLoop() {
-	defer close(c.in)
-	for {
-		_, data, err := c.conn.Read(c.ctx)
-		if err != nil {
-			return
-		}
-		var message api.ServerMessage
-		if err := json.Unmarshal(data, &message); err != nil {
-			continue
-		}
-		select {
-		case c.in <- message:
-		case <-c.ctx.Done():
-			return
-		}
-	}
 }
 
 func (c *wsClient) send(message any) {
@@ -161,41 +148,52 @@ func (c *wsClient) send(message any) {
 	}
 }
 
-// expect 等待一条指定类型的消息，跳过其它类型（并把跳过的记录下来便于失败诊断）。
+// 首帧必须是 welcome；之后只忽略异步房间快照，不跳过意外的回执或状态。
 func (c *wsClient) expect(want string) api.ServerMessage {
 	c.t.Helper()
-	deadline := time.After(e2eTimeout)
-	skipped := make([]string, 0, 4)
 	for {
-		select {
-		case message, ok := <-c.in:
-			if !ok {
-				c.t.Fatalf("连接已关闭，未收到 %s（跳过了 %v）", want, skipped)
-			}
-			if message.Type == want {
-				return message
-			}
-			skipped = append(skipped, message.Type)
-		case <-deadline:
-			c.t.Fatalf("等待 %s 超时（跳过了 %v）", want, skipped)
+		_, data, err := c.conn.Read(c.ctx)
+		if err != nil {
+			c.t.Fatalf("waiting for %s: %v", want, err)
+		}
+		var message api.ServerMessage
+		if err := json.Unmarshal(data, &message); err != nil {
+			c.t.Fatalf("decode ws message: %v", err)
+		}
+		if message.Type == want {
+			return message
+		}
+		if want == api.MsgWelcome || message.Type != api.MsgRoom {
+			c.t.Fatalf("want %s, received %s", want, data)
 		}
 	}
 }
 
-// drain 取走当前已排队的消息；不阻塞、不取消读取。
-func (c *wsClient) drain() []api.ServerMessage {
-	collected := make([]api.ServerMessage, 0, 8)
+func (c *wsClient) expectClose(code websocket.StatusCode) {
+	c.t.Helper()
 	for {
-		select {
-		case message, ok := <-c.in:
-			if !ok {
-				return collected
+		_, data, err := c.conn.Read(c.ctx)
+		if err != nil {
+			if websocket.CloseStatus(err) != code {
+				c.t.Fatalf("want close %d, got %v", code, err)
 			}
-			collected = append(collected, message)
-		default:
-			return collected
+			return
+		}
+		var message api.ServerMessage
+		if err := json.Unmarshal(data, &message); err != nil || message.Type != api.MsgRoom {
+			c.t.Fatalf("unexpected message before close %d: %s", code, data)
 		}
 	}
+}
+
+func (c *wsClient) action(requestID string, action any, wantOK bool) *api.Error {
+	c.t.Helper()
+	c.send(map[string]any{"type": api.MsgAction, "request_id": requestID, "action": action})
+	response := c.expect(api.MsgResponse)
+	if response.RequestID != requestID || response.OK == nil || *response.OK != wantOK || (response.Error == nil) != wantOK {
+		c.t.Fatalf("unexpected response to %q: %+v", requestID, response)
+	}
+	return response.Error
 }
 
 func roleCardID(t *testing.T, message api.ServerMessage) string {
@@ -214,45 +212,22 @@ func roleCardID(t *testing.T, message api.ServerMessage) string {
 	return view.RoleCard.ID
 }
 
-// readUntilRoleCard 跳过「已订阅但尚未开局」的那份 state，直到收到带角色卡的一份。
-//
-// 注意事项：连接建立时服务端会补发一份 waiting 阶段的 state（没有私有信息），
-// 它和开局后的 state 类型相同，因此必须按内容而不是按类型判断。
-func readUntilRoleCard(t *testing.T, client *wsClient) (api.ServerMessage, string) {
+type testGame struct {
+	rooms       *room.Manager
+	room        api.Room
+	host, actor *testClient
+	clients     map[string]*wsClient
+	dealt       map[string]string
+	seq         int64
+}
+
+// startGame 用三个真人连接完成开局落位，停在先手可掷骰移动的窗口。
+func startGame(t *testing.T, cfg config.Config) testGame {
 	t.Helper()
-	for range 10 {
-		message := client.expect(api.MsgState)
-		if card := roleCardID(t, message); card != "" {
-			return message, card
-		}
-	}
-	t.Fatal("no state message carrying a role card arrived")
-	return api.ServerMessage{}, ""
-}
-
-func rawMessages(messages []api.ServerMessage) string {
-	encoded, err := json.Marshal(messages)
-	if err != nil {
-		return ""
-	}
-	return string(encoded)
-}
-
-// TestFullGameOverRealSockets 是主线验收：三个真人客户端走完整流程。
-func TestFullGameOverRealSockets(t *testing.T) {
-	cfg := config.Config{Addr: "127.0.0.1:0"}
-	handler, hub, _ := build(cfg, zap.NewNop())
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = hub.Shutdown(shutdownCtx)
-	}()
-	server := httptest.NewServer(handler)
-	defer server.Close()
-
-	host := newTestClient(t, server.URL, "灵梦控")
-	second := newTestClient(t, server.URL, "紫控")
-	third := newTestClient(t, server.URL, "路人")
+	base, rooms := testServer(t, cfg)
+	host := newTestClient(t, base, "灵梦控")
+	second := newTestClient(t, base, "紫控")
+	third := newTestClient(t, base, "路人")
 
 	var created roomPayload
 	host.do(http.MethodPost, "/api/v1/rooms", host.token, map[string]any{
@@ -262,8 +237,8 @@ func TestFullGameOverRealSockets(t *testing.T) {
 		"seed":        7,
 	}, &created, http.StatusOK)
 	roomID := created.Data.RoomID
-	if created.Data.Phase != api.PhaseWaiting {
-		t.Fatalf("new room phase = %q, want waiting", created.Data.Phase)
+	if created.Data.Phase != api.PhaseWaiting || !created.Data.Seeded || created.Data.ExpiresAt.Sub(created.Data.CreatedAt) != 24*time.Hour {
+		t.Fatalf("unexpected waiting room: %+v", created.Data)
 	}
 
 	for _, client := range []*testClient{second, third} {
@@ -296,12 +271,18 @@ func TestFullGameOverRealSockets(t *testing.T) {
 
 	clients := map[string]*wsClient{}
 	for _, client := range []*testClient{host, second, third} {
-		clients[client.id] = dialWS(t, server.URL, client.token)
+		socket := client.dialWS()
+		waiting := socket.expect(api.MsgState)
+		if roleCardID(t, waiting) != "" || string(waiting.LegalActions) != "[]" {
+			t.Fatalf("unexpected waiting view: %+v", waiting)
+		}
+		clients[client.id] = socket
 	}
 
 	var started roomPayload
 	host.do(http.MethodPost, "/api/v1/rooms/"+roomID+"/start", host.token, nil, &started, http.StatusOK)
-	if started.Data.Phase != api.PhaseRunning || started.Data.GameID == nil {
+	if started.Data.Phase != api.PhaseRunning || started.Data.GameID == nil ||
+		started.Data.StartedAt == nil || started.Data.ExpiresAt.Sub(*started.Data.StartedAt) != 24*time.Hour {
 		t.Fatalf("start did not switch the room to running: %+v", started.Data)
 	}
 
@@ -310,12 +291,24 @@ func TestFullGameOverRealSockets(t *testing.T) {
 	dealt := map[string]string{}
 	latest := map[string]api.ServerMessage{}
 	for id, client := range clients {
-		state, card := readUntilRoleCard(t, client)
+		state := client.expect(api.MsgState)
+		card := roleCardID(t, state)
+		if card == "" || state.Seq == nil {
+			t.Fatalf("missing role or seq for %s: %+v", id, state)
+		}
 		dealt[id] = card
 		latest[id] = state
-	}
-	if len(dealt) != 3 {
-		t.Fatalf("expected 3 role cards, got %+v", dealt)
+		var events []struct {
+			Seq int64 `json:"seq"`
+		}
+		if err := json.Unmarshal(state.Events, &events); err != nil || len(events) < 2 {
+			t.Fatalf("missing game start and placement events: %s", state.Events)
+		}
+		for _, event := range events {
+			if event.Seq != *state.Seq {
+				t.Fatalf("unexpected start event seq %d, want %d", event.Seq, *state.Seq)
+			}
+		}
 	}
 	seen := map[string]string{}
 	for id, card := range dealt {
@@ -324,13 +317,16 @@ func TestFullGameOverRealSockets(t *testing.T) {
 		}
 		seen[card] = id
 	}
-	for id, client := range clients {
-		text := rawMessages(client.drain())
+	for id, state := range latest {
+		text, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for otherID, card := range dealt {
 			if otherID == id {
 				continue
 			}
-			if strings.Contains(text, `"`+card+`"`) {
+			if bytes.Contains(text, []byte(`"`+card+`"`)) {
 				t.Errorf("player %s received %s's role card (%s) over the wire", id, otherID, card)
 			}
 		}
@@ -342,8 +338,8 @@ func TestFullGameOverRealSockets(t *testing.T) {
 		Value json.RawMessage `json:"value"`
 	}
 	turnOwner := ""
-	for guard := 0; guard < 16; guard++ {
-		readyToMove := false
+	readyToMove := false
+	for guard := range 16 {
 		var selected json.RawMessage
 		selectedBy := ""
 		bestPriority := 3
@@ -394,81 +390,304 @@ func TestFullGameOverRealSockets(t *testing.T) {
 		}
 
 		requestID := fmt.Sprintf("opening-%d", guard)
-		clients[selectedBy].send(map[string]any{
-			"type": api.MsgAction, "request_id": requestID, "action": selected,
-		})
-		response := clients[selectedBy].expect(api.MsgResponse)
-		if response.RequestID != requestID || response.OK == nil || !*response.OK {
-			t.Fatalf("opening action failed: %+v", response)
-		}
+		clients[selectedBy].action(requestID, selected, true)
 		for id, client := range clients {
 			latest[id] = client.expect(api.MsgState)
 		}
 	}
-	if _, ok := dealt[turnOwner]; !ok {
-		t.Fatalf("core named %q as the first player, but it is not in the roster", turnOwner)
+	for _, player := range []*testClient{host, second, third} {
+		if readyToMove && player.id == turnOwner && latest[turnOwner].Seq != nil {
+			return testGame{rooms: rooms, room: started.Data, host: host, actor: player,
+				clients: clients, dealt: dealt, seq: *latest[turnOwner].Seq}
+		}
+	}
+	t.Fatalf("core named %q as the first player without a valid view", turnOwner)
+	return testGame{}
+}
+
+// TestFullGameOverRealSockets 验证动作权限、回执和按收件人补齐的真实协议。
+func TestFullGameOverRealSockets(t *testing.T) {
+	game := startGame(t, config.Config{TurnTimeout: 0})
+	if game.room.TurnDeadline != nil {
+		t.Fatalf("disabled timer still has a deadline: %v", game.room.TurnDeadline)
+	}
+	game.rooms.Tick(time.Now().Add(time.Hour))
+	actor := game.clients[game.actor.id]
+	var other string
+	for id := range game.clients {
+		if id != game.actor.id {
+			other = id
+			break
+		}
+	}
+	for _, tc := range []struct {
+		id     string
+		action map[string]any
+	}{
+		{"create", map[string]any{"type": "create", "players": []map[string]string{{"id": "a"}, {"id": "b"}, {"id": "c"}}}},
+		{"start", map[string]any{"type": "start"}},
+		{"state", map[string]any{"type": "state", "viewer": other}},
+		{"abort", map[string]any{"type": "abort"}},
+		{"viewer", map[string]any{"type": "move", "mode": "dice", "viewer": other}},
+		{"cursor", map[string]any{"type": "move", "mode": "dice", "since_seq": -1}},
+		{"fraction", map[string]any{"type": "respond", "prompt_id": "p", "value": map[string]any{"die": "d4", "face": 1.5}}},
+	} {
+		rejected := actor.action("forged-"+tc.id, tc.action, false)
+		if rejected.Code == api.CodeInternal || tc.id == "fraction" && rejected.Code != "BAD_REQUEST" {
+			t.Fatalf("unexpected rejection for %s: %v", tc.id, rejected)
+		}
+	}
+	// 只有合法移动能推进序号。其它人收到的第一条游戏消息必须是这一步的 state。
+	actor.action("c-1", map[string]any{"type": "move", "mode": "dice"}, true)
+	seq := game.seq + 1
+	var live json.RawMessage
+	for id, client := range game.clients {
+		state := client.expect(api.MsgState)
+		if state.Seq == nil || *state.Seq != seq || roleCardID(t, state) != game.dealt[id] {
+			t.Fatalf("unexpected state for %s: %+v", id, state)
+		}
+		if id == game.actor.id {
+			live = state.Events
+		}
+	}
+	if !bytes.Contains(live, []byte(`"dice_rolled"`)) {
+		t.Fatalf("missing movement dice: %s", live)
 	}
 
-	// 当前行动者提交 Core 已枚举的掷骰移动：应收到 response（先）→ state（后）。
-	actor := clients[turnOwner]
-	actor.send(map[string]any{"type": api.MsgAction, "request_id": "c-1", "action": map[string]any{"type": "move", "mode": "dice"}})
-	response := actor.expect(api.MsgResponse)
-	if response.RequestID != "c-1" || response.OK == nil || !*response.OK {
-		t.Fatalf("unexpected action response: %+v", response)
+	// 实际换连接；首帧 welcome 后自动补发的状态不带历史，再显式同步增量。
+	reconnected := game.actor.dialWS()
+	initial := reconnected.expect(api.MsgState)
+	if initial.Seq == nil || *initial.Seq != seq || len(initial.Events) != 0 {
+		t.Fatalf("bad reconnect state: %+v", initial)
 	}
-	state := actor.expect(api.MsgState)
-	if state.Seq == nil {
-		t.Fatalf("state message carries no seq: %+v", state)
-	}
-	seq := *state.Seq
-
-	// 断线补齐：新连接带 since_seq 同步，拿到增量事件。
-	reconnected := clients[second.id]
-	reconnected.send(map[string]any{"type": api.MsgSync, "since_seq": seq - 1})
+	reconnected.send(map[string]any{"type": api.MsgSync, "since_seq": game.seq})
 	synced := reconnected.expect(api.MsgState)
-	if synced.Seq == nil || *synced.Seq < seq {
-		t.Fatalf("sync returned an older seq: %+v", synced.Seq)
+	if synced.Seq == nil || *synced.Seq != seq || roleCardID(t, synced) != game.dealt[game.actor.id] {
+		t.Fatalf("bad synced state: %+v", synced)
+	}
+	replay := reconnected.expect(api.MsgEvents)
+	if !bytes.Equal(replay.Events, live) {
+		t.Fatalf("sync events %s differ from live %s", replay.Events, live)
 	}
 
 	// HTTP 侧的状态查询同样只返回请求者自己的私有信息。
+	host := game.host
+	path := "/api/v1/rooms/" + game.room.RoomID + "/state"
 	var view struct {
-		OK   bool `json:"ok"`
-		Data struct {
-			Room    *api.Room       `json:"room"`
-			Seq     int64           `json:"seq"`
-			Private json.RawMessage `json:"private"`
-		} `json:"data"`
+		Data api.RoomState `json:"data"`
 	}
-	host.do(http.MethodGet, "/api/v1/rooms/"+roomID+"/state", host.token, nil, &view, http.StatusOK)
-	if view.Data.Seq < seq {
-		t.Errorf("HTTP state returned seq %d, want >= %d", view.Data.Seq, seq)
+	host.do(http.MethodGet, path, host.token, nil, &view, http.StatusOK)
+	if view.Data.Seq != seq || len(view.Data.Events) != 0 || !bytes.Contains(view.Data.Private, []byte(`"`+game.dealt[host.id]+`"`)) {
+		t.Fatalf("bad HTTP snapshot: %+v", view.Data)
 	}
-	text := string(view.Data.Private)
-	for otherID, card := range dealt {
-		if otherID == host.id {
-			continue
-		}
-		if strings.Contains(text, card) {
+	for otherID, card := range game.dealt {
+		if otherID != host.id && bytes.Contains(view.Data.Private, []byte(`"`+card+`"`)) {
 			t.Errorf("HTTP state for %s leaked %s's role card", host.id, otherID)
 		}
+	}
+	host.do(http.MethodGet, path+"?since_seq=%zz", host.token, nil, nil, http.StatusBadRequest)
+}
+
+func TestExpiryKeepsSession(t *testing.T) {
+	game := startGame(t, config.Config{TurnTimeout: 0})
+	game.rooms.Tick(game.room.ExpiresAt)
+	for _, socket := range game.clients {
+		socket.expectClose(api.CloseRoomExpired)
+	}
+	host := game.host
+	reconnected := host.dialWS()
+	for _, suffix := range []string{"", "/state"} {
+		var result api.Envelope
+		host.do(http.MethodGet, "/api/v1/rooms/"+game.room.RoomID+suffix, host.token, nil, &result, http.StatusNotFound)
+		if result.OK || result.Error == nil || result.Error.Code != api.CodeRoomNotFound {
+			t.Fatalf("expired room: %+v", result)
+		}
+	}
+	for _, kind := range []string{api.MsgAction, api.MsgSync} {
+		requestID := "expired-" + kind
+		message := api.ClientMessage{Type: kind, RequestID: requestID}
+		if kind == api.MsgAction {
+			message.Action = json.RawMessage(`{"type":"pass"}`)
+		}
+		reconnected.send(message)
+		reply := reconnected.expect(api.MsgError)
+		if reply.RequestID != requestID || reply.Error == nil || reply.Error.Code != api.CodeNotInRoom {
+			t.Fatalf("wrong error for %s: %+v", requestID, reply)
+		}
+	}
+	var created roomPayload
+	host.do(http.MethodPost, "/api/v1/rooms", host.token, map[string]any{"name": "下一局", "max_players": 3}, &created, http.StatusOK)
+	if created.Data.HostPlayerID != host.id || created.Data.Seeded {
+		t.Fatalf("unexpected replacement room: %+v", created.Data)
+	}
+	reconnected.send(api.ClientMessage{Type: api.MsgPing})
+	reconnected.expect(api.MsgPong)
+}
+
+func TestNaturalSettlementIsReadOnly(t *testing.T) {
+	game := startGame(t, config.Config{})
+	// 真正走到 Core 终局：跳过场所，能攻击就攻击；移动询问选一个合法落点。
+	actor := game.actor.id
+	action := json.RawMessage(`{"type":"move","mode":"dice"}`)
+	for step := range 300 {
+		game.clients[actor].action(fmt.Sprintf("play-%d", step), action, true)
+		actor, action = "", nil
+		for id, client := range game.clients {
+			state := client.expect(api.MsgState)
+			var legal []json.RawMessage
+			if err := json.Unmarshal(state.LegalActions, &legal); err != nil {
+				t.Fatalf("bad legal actions for %s: %v", id, err)
+			}
+			for _, candidate := range legal {
+				var move struct {
+					Type string `json:"type"`
+				}
+				if err := json.Unmarshal(candidate, &move); err != nil {
+					t.Fatal(err)
+				}
+				switch move.Type {
+				case "move", "attack", "respond", "pass":
+					actor, action = id, candidate
+				}
+				if actor == id {
+					break
+				}
+			}
+		}
+		if actor == "" {
+			checkSettlement(t, game, false)
+			return
+		}
+	}
+	t.Fatal("did not reach settlement")
+}
+
+func TestConcessionIsReadOnly(t *testing.T) {
+	game := startGame(t, config.Config{TurnTimeout: time.Minute, TimeoutStrikes: 1})
+	game.rooms.Tick(time.Now().Add(time.Hour))
+	checkSettlement(t, game, true)
+}
+
+func checkSettlement(t *testing.T, game testGame, conceded bool) {
+	t.Helper()
+	actor := game.actor
+	path := "/api/v1/rooms/" + game.room.RoomID + "/state"
+	var view struct {
+		Data api.RoomState `json:"data"`
+	}
+	actor.do(http.MethodGet, path, actor.token, nil, &view, http.StatusOK)
+	state := view.Data
+	if state.Room == nil || state.Room.Phase != api.PhaseFinished || string(state.LegalActions) != "[]" {
+		t.Fatalf("expected a read-only settlement: %+v", state)
+	}
+	var public struct {
+		Result *struct {
+			Winners []json.RawMessage `json:"winners"`
+		} `json:"result"`
+		Players []struct {
+			ID   string `json:"id"`
+			Role struct {
+				ID string `json:"id"`
+			} `json:"role"`
+		} `json:"players"`
+	}
+	if err := json.Unmarshal(state.State, &public); err != nil || len(public.Players) != len(game.dealt) {
+		t.Fatalf("bad settlement: %s", state.State)
+	}
+	if conceded {
+		result := state.Room.Result
+		if result == nil || result.Conceder != actor.id || result.Cause != "timeout" || public.Result != nil {
+			t.Fatalf("expected a timeout concession: %+v", state)
+		}
+	} else if public.Result == nil || len(public.Result.Winners) == 0 || state.Room.Result != nil {
+		t.Fatalf("missing natural winners: %+v", state)
+	}
+	for _, p := range public.Players {
+		if p.Role.ID == "" || p.Role.ID != game.dealt[p.ID] {
+			t.Fatalf("settlement gave %s role %s, want %s", p.ID, p.Role.ID, game.dealt[p.ID])
+		}
+	}
+	reconnected := actor.dialWS()
+	initial := reconnected.expect(api.MsgState)
+	if string(initial.LegalActions) != "[]" || initial.WaitingFor != "" || string(initial.Pending) != "null" {
+		t.Fatalf("finished game is actionable: %+v", initial)
+	}
+	err := reconnected.action("after-settlement", map[string]any{"type": "pass"}, false)
+	if err.Code != api.CodeForbidden {
+		t.Fatalf("expected phase rejection, got %v", err)
+	}
+	reconnected.send(api.ClientMessage{Type: api.MsgSync})
+	after := reconnected.expect(api.MsgState)
+	if after.Seq == nil || *after.Seq != state.Seq || !bytes.Equal(after.State, state.State) {
+		t.Fatalf("post-settlement action mutated state: %+v", after)
+	}
+}
+
+func TestShutdownDrainsHTTPAndWebSocketTogether(t *testing.T) {
+	handler, hub, rooms := build(config.Config{}, zap.NewNop())
+	inFlight, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/version" {
+			close(inFlight)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), e2eTimeout)
+	defer cancel()
+	socket := newTestClient(t, server.URL, "联机").dialWS()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/v1/version", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := make(chan error, 1)
+	go func() {
+		res, err := server.Client().Do(request)
+		if err == nil {
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				err = fmt.Errorf("version: %s", res.Status)
+			}
+		}
+		response <- err
+	}()
+	select {
+	case <-inFlight:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	draining, done := make(chan struct{}), make(chan error, 1)
+	server.Config.RegisterOnShutdown(func() { close(draining) })
+	go func() {
+		done <- errors.Join(shutdown(ctx, server.Config, hub, rooms))
+	}()
+	// 不先释放 HTTP 请求；HTTP 和 WS 都必须已开始关闭。
+	select {
+	case <-draining:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	socket.expectClose(websocket.StatusGoingAway)
+	close(release)
+	if err := <-response; err != nil {
+		t.Errorf("in-flight HTTP: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("shutdown: %v", err)
 	}
 }
 
 // TestWebSocketRejectsUnauthenticated 断言 bad first message 会以 4001 关闭连接。
 func TestWebSocketRejectsUnauthenticated(t *testing.T) {
-	cfg := config.Config{Addr: "127.0.0.1:0"}
-	handler, hub, _ := build(cfg, zap.NewNop())
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = hub.Shutdown(shutdownCtx)
-	}()
-	server := httptest.NewServer(handler)
-	defer server.Close()
-
+	base, _ := testServer(t, config.Config{})
 	ctx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
 	defer cancel()
-	url := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/ws"
+	url := "ws" + strings.TrimPrefix(base, "http") + "/api/v1/ws"
 	conn, _, err := websocket.Dial(ctx, url, nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)

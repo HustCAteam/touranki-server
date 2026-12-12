@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestLoadDefaults(t *testing.T) {
 	cfg, err := Load()
@@ -51,39 +55,71 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 	}
 }
 
-func TestOriginAllowed(t *testing.T) {
-	cfg := Config{AllowedOrigins: []string{"https://play.example"}}
-	cases := []struct {
-		name   string
-		origin string
-		host   string
-		want   bool
-	}{
-		{"非浏览器客户端没有 Origin", "", "example.com", true},
-		{"同源 http", "http://example.com", "example.com", true},
-		{"同源 https", "https://example.com", "example.com", true},
-		{"同源带端口", "http://127.0.0.1:5173", "127.0.0.1:5173", true},
-		{"白名单命中", "https://play.example", "server.example", true},
-		{"白名单带结尾斜杠", "https://play.example/", "server.example", true},
-		{"跨站未授权", "https://evil.example", "server.example", false},
-		{"伪造同名主机但协议不符", "http://play.example", "server.example", false},
-		{"同源判断不吃前缀欺骗", "http://example.com.evil.example", "example.com", false},
+func TestLoadRejectsInvalidOrigins(t *testing.T) {
+	for _, value := range []string{"*", "https://user@host", "https://host/app", "http://localhost:99999", "http://app,ws://second"} {
+		t.Setenv(EnvAllowedOrigins, value)
+		if _, err := Load(); err == nil {
+			t.Errorf("Load accepted %s=%q", EnvAllowedOrigins, value)
+		}
 	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			if got := cfg.OriginAllowed(testCase.origin, testCase.host); got != testCase.want {
-				t.Errorf("OriginAllowed(%q, %q) = %v, want %v", testCase.origin, testCase.host, got, testCase.want)
+}
+
+func TestCheckOrigin(t *testing.T) {
+	cfg := Config{AllowedOrigins: []string{"https://play.example", "http://localhost:5173"}}
+	cases := []struct {
+		name, target, origin string
+		cross, allowed       bool
+	}{
+		{"非浏览器", "http://example.com", "", false, true},
+		{"明文", "http://example.com", "http://example.com", false, true},
+		{"TLS", "https://example.com", "https://example.com", false, true},
+		{"TLS 默认端口", "https://example.com:443", "https://EXAMPLE.com", false, true},
+		{"明文默认端口", "http://example.com", "http://example.com:80", false, true},
+		{"非默认端口", "http://127.0.0.1:5173", "http://127.0.0.1:5173", false, true},
+		{"IPv6", "https://[::1]", "https://[0:0:0:0:0:0:0:1]:443", false, true},
+		{"端口不同", "http://example.com", "http://example.com:5173", true, false},
+		{"明文伪造 TLS", "http://example.com", "https://example.com", true, false},
+		{"TLS 来自明文", "https://example.com", "http://example.com", true, false},
+		{"白名单反代", "http://play.example", "https://play.example", true, true},
+		{"白名单默认端口", "http://server.example", "https://play.example:443", true, true},
+		{"白名单不同端口", "http://server.example", "http://localhost:5174", true, false},
+		{"白名单结尾斜杠", "http://server.example", "https://play.example/", true, true},
+		{"不同协议", "http://server.example", "http://play.example", true, false},
+		{"前缀欺骗", "http://example.com", "http://example.com.evil.example", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			r.Header.Set("X-Forwarded-Proto", "https")
+			r.Header.Set("X-Forwarded-Host", "play.example")
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			origin, cross, allowed := cfg.CheckOrigin(r)
+			if cross != tc.cross || allowed != tc.allowed || (allowed && origin != tc.origin && origin+"/" != tc.origin) {
+				t.Errorf("CheckOrigin = (%q, %v, %v), want (%q, %v, %v)", origin, cross, allowed, tc.origin, tc.cross, tc.allowed)
 			}
 		})
 	}
 }
 
-func TestOriginAllowedWithoutAllowlistIsSameOriginOnly(t *testing.T) {
-	cfg := Config{}
-	if !cfg.OriginAllowed("http://example.com", "example.com") {
-		t.Error("same-origin must always be allowed")
+func TestCheckOriginRejectsMalformedAndMultipleHeaders(t *testing.T) {
+	for _, value := range []string{
+		"", "null", "https://", "https://app:", "https://app:65536",
+		"https://app?", "https://app#", "https://app//", "https://app/path",
+		"https://user@app", "https://app@evil", "https://%61pp", "https://app,https://evil",
+		"https://app https://evil", "https://app\\@evil", "https://[::1%25lo]",
+	} {
+		r := httptest.NewRequest(http.MethodGet, "https://app", nil)
+		r.Header.Set("Origin", value)
+		if _, _, ok := (Config{}).CheckOrigin(r); ok {
+			t.Errorf("accepted Origin %q", value)
+		}
 	}
-	if cfg.OriginAllowed("https://evil.example", "example.com") {
-		t.Error("empty allowlist must not allow cross-origin")
+	r := httptest.NewRequest(http.MethodGet, "https://app", nil)
+	r.Header.Add("Origin", "https://app")
+	r.Header.Add("Origin", "https://other")
+	if _, _, ok := (Config{}).CheckOrigin(r); ok {
+		t.Error("accepted multiple origins")
 	}
 }

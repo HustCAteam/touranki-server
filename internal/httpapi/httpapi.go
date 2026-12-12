@@ -12,13 +12,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"slices"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"go.uber.org/zap"
+
+	tourankicore "touranki-core"
 
 	"touranki-server/internal/api"
 	"touranki-server/internal/config"
@@ -121,15 +123,17 @@ func New(deps Deps) http.Handler {
 	}
 
 	mux := http.NewServeMux()
-	seen := make(map[string]bool, 12)
-	// route 注册一条带方法的业务路由，并为同一路径补一条「方法不允许」兜底。
-	// 注意事项：Go 1.22+ 的 mux 中 "GET /x" 比 "/x" 更具体，两者不冲突（docs/server.md）。
+	// 方法表同时用于路由和 405 的 Allow 头；ServeMux 的 GET 也匹配 HEAD。
+	methods := make(map[string]string)
 	route := func(method, path string, next http.Handler) {
 		mux.Handle(method+" "+path, next)
-		if !seen[path] {
-			seen[path] = true
-			mux.HandleFunc(path, h.methodNotAllowed)
+		if method == http.MethodGet {
+			method += ", HEAD"
 		}
+		if prev := methods[path]; prev != "" {
+			method = prev + ", " + method
+		}
+		methods[path] = method
 	}
 
 	route(http.MethodGet, "/healthz", http.HandlerFunc(h.health))
@@ -149,7 +153,16 @@ func New(deps Deps) http.Handler {
 	if ws == nil {
 		ws = http.HandlerFunc(h.wsUnavailable)
 	}
-	mux.Handle("/api/v1/ws", ws)
+	route(http.MethodGet, "/api/v1/ws", ws)
+
+	for path, allow := range methods {
+		mux.HandleFunc(path, h.otherMethod(allow))
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		h.writeJSON(w, http.StatusNotFound, api.Envelope{
+			Error: api.NewError(api.CodeBadMessage, "请求路径不存在"),
+		})
+	})
 
 	return h.logRequests(h.cors(mux))
 }
@@ -169,6 +182,7 @@ type authed func(w http.ResponseWriter, r *http.Request, sess session.Session)
 // 也不改动 token 的原文记录（日志只记 player_id）。
 func (h *handler) protect(next authed) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if err := h.ready(); err != nil {
 			h.writeError(w, err)
 			return
@@ -187,50 +201,18 @@ func (h *handler) protect(next authed) http.Handler {
 	})
 }
 
-// cors 处理跨域请求：白名单跨域写 CORS 头，预检请求单独应答，未列入白名单的来源
-// 在写操作上直接 403（docs/server.md）。
-//
-// 参数：
-//   - next http.Handler：业务处理器。
-//
-// 返回值：
-//   - http.Handler：包装后的处理器。
-//
-// 注意事项：同一响应只写一次 CORS 头；同源与无 Origin 的请求不写 CORS 头。
+// cors 按实际请求来源决定能否访问；所有响应（包括没有 Origin 的请求）都
+// 必须按 Origin 分开缓存，以免浏览器拿到错误的跨域响应头。
 func (h *handler) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin, cross := crossOrigin(r)
-		if origin == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		allowed := h.cfg.OriginAllowed(origin, r.Host)
-		if r.Method == http.MethodOptions {
-			// 带 Origin 的 OPTIONS 一律按预检处理（浏览器预检不带 Authorization）。
-			if !allowed {
-				h.writeError(w, api.NewError(api.CodeForbidden, "来源不在白名单内"))
-				return
-			}
-			if cross {
-				setCORS(w, origin)
-			}
-			header := w.Header()
-			header.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			header.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+		w.Header().Add("Vary", "Origin")
+		origin, cross, allowed := h.cfg.CheckOrigin(r)
 		if !allowed {
-			if isStateChanging(r.Method) {
-				h.writeError(w, api.NewError(api.CodeForbidden, "来源不在白名单内"))
-				return
-			}
-			// 读请求照常服务但不写 CORS 头：浏览器端会被 CORS 拦下，服务端不额外拒绝。
-			next.ServeHTTP(w, r)
+			h.writeError(w, api.NewError(api.CodeForbidden, "来源不在白名单内"))
 			return
 		}
 		if cross {
-			setCORS(w, origin)
+			w.Header().Set("Access-Control-Allow-Origin", origin)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -307,6 +289,7 @@ func (h *handler) version(w http.ResponseWriter, r *http.Request) {
 
 // createSession 创建游客会话（docs/server.md：无需鉴权）。
 func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if h.sessions == nil {
 		h.writeError(w, api.NewError(api.CodeInternal, "服务器依赖未就绪"))
 		return
@@ -399,25 +382,15 @@ func (h *handler) createRoom(w http.ResponseWriter, r *http.Request, sess sessio
 	h.writeData(w, created)
 }
 
-// normalizeRuleset 校验 ruleset 的形状（docs/server.md：Server 只做字段级校验）。
-//
-// 参数：
-//   - ruleset json.RawMessage：前端原样传来的 ruleset，可为空或 JSON null。
-//
-// 返回值：
-//   - json.RawMessage：去空白后的原样字节；空或 null 时返回 nil（表示未指定，交给 Core 用默认值）。
-//   - *api.Error：不是 JSON 对象时返回 BAD_MESSAGE。
-//
-// 注意事项：字段取值（mode、能力开关……）的合法性由 Core 判定（docs/server.md），本层
-// 只保证它是个对象，并原样转发给房间管理器，不做字段增删。
+// normalizeRuleset 在创建房间前按 Core 的建局规则验证已知字段；不重新编码，
+// 以保留扩展字段。缺省或 null 交给 Core 使用默认规则。
 func normalizeRuleset(ruleset json.RawMessage) (json.RawMessage, *api.Error) {
 	raw := bytes.TrimSpace(ruleset)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
 	}
-	var probe map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &probe); err != nil {
-		return nil, api.NewError(api.CodeBadMessage, "ruleset 必须是 JSON 对象")
+	if err := tourankicore.ValidateRuleset(raw); err != nil {
+		return nil, api.NewError(api.CodeBadMessage, "ruleset 必须是模式和字段类型合法的 JSON 对象")
 	}
 	return raw, nil
 }
@@ -546,8 +519,12 @@ func (h *handler) roomState(w http.ResponseWriter, r *http.Request, sess session
 //
 // 注意事项：nil 表示「只要全量状态」，必须与 0 区分开，因此这里用指针表达存在性。
 func parseSinceSeq(r *http.Request) (*int64, *api.Error) {
-	values, ok := r.URL.Query()["since_seq"]
-	if !ok || len(values) == 0 {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, api.NewError(api.CodeBadMessage, "查询参数格式错误")
+	}
+	values := query["since_seq"]
+	if len(values) == 0 {
 		return nil, nil
 	}
 	if len(values) > 1 {
@@ -564,14 +541,20 @@ func parseSinceSeq(r *http.Request) (*int64, *api.Error) {
 	return &seq, nil
 }
 
-// methodNotAllowed 是已知路径上方法不匹配时的兜底（docs/server.md：错误一律走信封）。
-//
-// 注意事项：错误体沿用 BAD_MESSAGE，但状态码必须是 405，因此不走 writeError 的映射。
-func (h *handler) methodNotAllowed(w http.ResponseWriter, r *http.Request) {
-	h.writeJSON(w, http.StatusMethodNotAllowed, api.Envelope{
-		OK:    false,
-		Error: api.NewError(api.CodeBadMessage, "该路径不支持 "+r.Method+" 方法"),
-	})
+// otherMethod 仅在已知路径上处理不带鉴权的浏览器预检，其余方法返回 405。
+func (h *handler) otherMethod(allow string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Allow", allow)
+		h.writeJSON(w, http.StatusMethodNotAllowed, api.Envelope{
+			Error: api.NewError(api.CodeBadMessage, "该路径不支持 "+r.Method+" 方法"),
+		})
+	}
 }
 
 // wsUnavailable 在未注入 WebSocket 处理器时兜底。
@@ -690,52 +673,4 @@ func bearerToken(r *http.Request) (string, bool) {
 // unauthorizedError 构造缺 token / token 无效的统一错误。
 func unauthorizedError() *api.Error {
 	return api.NewError(api.CodeUnauthorized, "缺少或无效的 token")
-}
-
-// crossOrigin 判断请求是否来自跨域来源。
-//
-// 参数：
-//   - r *http.Request：请求。
-//
-// 返回值：
-//   - string：Origin 头的值；没有 Origin 时为空串。
-//   - bool：是否跨域（同源返回 false）。
-//
-// 注意事项：同源判定与 config.OriginAllowed 一致（Origin 等于 http/https + Host）；
-// 空 Origin（curl、非浏览器）既不同源也不跨域，无需 CORS 头。
-func crossOrigin(r *http.Request) (string, bool) {
-	origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
-	if origin == "" {
-		return "", false
-	}
-	if host := r.Host; host != "" && (origin == "http://"+host || origin == "https://"+host) {
-		return origin, false
-	}
-	return origin, true
-}
-
-// isStateChanging 报告某方法是否会改变服务端状态。
-func isStateChanging(method string) bool {
-	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return false
-	default:
-		return true
-	}
-}
-
-// setCORS 写出跨域响应头。
-//
-// 参数：
-//   - w http.ResponseWriter：响应。
-//   - origin string：已通过白名单校验的来源。
-//
-// 注意事项：用 Set 覆盖而非追加，保证同一响应不会出现重复的
-// Access-Control-Allow-Origin / Vary。
-func setCORS(w http.ResponseWriter, origin string) {
-	header := w.Header()
-	header.Set("Access-Control-Allow-Origin", origin)
-	if !slices.Contains(header.Values("Vary"), "Origin") {
-		header.Add("Vary", "Origin")
-	}
 }

@@ -2,6 +2,7 @@ package room
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -17,8 +18,8 @@ func TestMessagesForKeepsPrivateViewsApart(t *testing.T) {
 		ok:    true,
 		state: json.RawMessage(`{"phase":"running"}`),
 		views: map[string]coreView{
-			"p-1": {Public: json.RawMessage(`{"phase":"running"}`), Private: json.RawMessage(`{"role_card":{"id":"cirno"}}`)},
-			"p-2": {Public: json.RawMessage(`{"phase":"running"}`), Private: json.RawMessage(`{"role_card":{"id":"marisa"}}`)},
+			"p-1": {Private: json.RawMessage(`{"role_card":{"id":"cirno"}}`)},
+			"p-2": {Private: json.RawMessage(`{"role_card":{"id":"marisa"}}`)},
 		},
 		pending:   json.RawMessage(`{"prompt_id":"pr-1","player":"p-2","kind":"choose_place"}`),
 		pendingTo: "p-2",
@@ -106,6 +107,128 @@ func TestEventsForFiltersPrivateEvents(t *testing.T) {
 	if events := eventsFor(outcome{ok: true}, "p-1", 0); events != nil {
 		t.Errorf("no events must yield nil (省略字段), got %s", string(events))
 	}
+}
+
+func TestEventsForUsesOriginalBatchIndexAfterFiltering(t *testing.T) {
+	result := outcome{
+		events: []coreEvent{
+			{seq: 4, visibility: "public", raw: json.RawMessage(`{"type":"move"}`)},
+			{seq: 5, visibility: "private", to: []string{"p-2"}, raw: json.RawMessage(`{"type":"revealed"}`)},
+			{seq: 5, visibility: "public", raw: json.RawMessage(`{"type":"klein_resolved"}`)},
+			{seq: 5, visibility: "public", raw: json.RawMessage(`{"type":"damage"}`)},
+		},
+		views: map[string]coreView{
+			"p-1": {EventOverrides: map[int]json.RawMessage{
+				0: json.RawMessage(`{"type":"stale"}`),
+				1: json.RawMessage(`{"type":"hidden"}`),
+				2: json.RawMessage(`{"type":"klein_resolved","data":{"card_id":"kleinji_a1"}}`),
+			}},
+		},
+	}
+	const want = `[{"type":"klein_resolved","data":{"card_id":"kleinji_a1"}},{"type":"damage"}]`
+	if got := eventsFor(result, "p-1", 5); string(got) != want {
+		t.Errorf("filtered events = %s, want %s", got, want)
+	}
+}
+
+// 使用 Core 的 s09 发牌与移动序列，覆盖实时广播、单人重连和认输后的全视图重放。
+func TestKleinDeclarationPrivacyAcrossPushAndReplay(t *testing.T) {
+	f := newFixture(t, 3, `{"mode":"normal","abilities":true}`)
+	created, apiErr := f.manager.lookup(f.roomID)
+	if apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	seed := int64(6025)
+	created.mu.Lock()
+	created.seed = &seed
+	created.mu.Unlock()
+	receiver, giver, other := f.players[0].PlayerID, f.players[1].PlayerID, f.players[2].PlayerID
+	if _, apiErr := f.manager.Start(f.roomID, receiver); apiErr != nil {
+		t.Fatal(apiErr)
+	}
+
+	start := f.sink.window()
+	var resolution int
+	for i, step := range []struct{ actor, action string }{
+		{giver, `{"type":"move","mode":"dice"}`},
+		{giver, `{"type":"area","place":"kleinji"}`},
+		{giver, `{"type":"play_card","card":"kleinji_a1"}`},
+		{giver, fmt.Sprintf(`{"type":"respond","prompt_id":"pr-1","value":%q}`, receiver)},
+		{receiver, `{"type":"respond","prompt_id":"pr-2","value":"obey"}`},
+	} {
+		resolution = f.sink.window()
+		if apiErr := f.manager.Action(t.Context(), f.roomID, step.actor, fmt.Sprintf("r-%d", i), json.RawMessage(step.action), f.sink.reply(step.actor)); apiErr != nil {
+			t.Fatalf("%s: %v", step.action, apiErr)
+		}
+	}
+	check := func(viewer, raw string, events, private json.RawMessage) {
+		t.Helper()
+		if strings.Contains(raw, `"event_overrides"`) || (viewer == other && strings.Contains(raw, "kleinji_a1")) {
+			t.Fatalf("private event data leaked to %s: %s", viewer, raw)
+		}
+		var batch []struct {
+			Type string `json:"type"`
+			Data struct {
+				Player    string `json:"player"`
+				Direction string `json:"direction"`
+				CardID    string `json:"card_id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(events, &batch); err != nil {
+			t.Fatalf("%s: decode events: %v", viewer, err)
+		}
+		wantCard := "kleinji_a1"
+		if viewer == other {
+			wantCard = ""
+		} else if !strings.Contains(string(private), `"card_id":"kleinji_a1"`) {
+			t.Errorf("%s: missing private memory: %s", viewer, private)
+		}
+		count := 0
+		for _, event := range batch {
+			if event.Type == "klein_resolved" {
+				count++
+				if event.Data.Player != receiver || event.Data.Direction != "obey" || event.Data.CardID != wantCard {
+					t.Errorf("%s: incorrect declaration: %+v", viewer, event.Data)
+				}
+			}
+		}
+		if count != 1 {
+			t.Errorf("%s: got %d declarations, want one: %s", viewer, count, events)
+		}
+	}
+	for _, message := range f.sink.forPlayer(start, other) {
+		if strings.Contains(message.raw, "kleinji_a1") {
+			t.Fatalf("bystander saw a private card: %s", message.raw)
+		}
+	}
+	for _, player := range f.players {
+		pushed := stateMessages(f.sink.since(resolution), player.PlayerID)
+		if len(pushed) != 1 {
+			t.Fatalf("%s: expected one resolution state, got %d", player.PlayerID, len(pushed))
+		}
+		check(player.PlayerID, pushed[0].raw, pushed[0].message.Events, pushed[0].message.Private)
+	}
+	replay := func() {
+		t.Helper()
+		since := int64(0)
+		for _, player := range f.players {
+			view, apiErr := f.manager.State(f.roomID, player.PlayerID, &since)
+			if apiErr != nil {
+				t.Fatal(apiErr)
+			}
+			raw, err := json.Marshal(view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(player.PlayerID, string(raw), view.Events, view.Private)
+		}
+	}
+	replay()
+	f.manager.concede(created, giver, "disconnect")
+	if f.room(t).Phase != api.PhaseFinished {
+		t.Fatal("expected terminal replay after concession")
+	}
+	replay()
 }
 
 func TestMessagesForSkipsEverythingOnFailure(t *testing.T) {
