@@ -37,6 +37,159 @@ func TestOfflinePreservesRemainingTime(t *testing.T) {
 	}
 }
 
+func TestReconnectUsesRegistrationTime(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		offline         time.Duration
+		delayDisconnect bool
+		late            bool
+	}{
+		{"before-grace", defaultDisconnectGrace - time.Nanosecond, false, false},
+		{"both-notifications-delayed", defaultDisconnectGrace - time.Nanosecond, true, false},
+		{"at-grace", defaultDisconnectGrace, false, true},
+		{"after-grace", defaultDisconnectGrace + time.Nanosecond, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTimerFixture(t, 2)
+			id := f.turnOwner(t)
+			r, err := f.manager.lookup(f.roomID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.clock.Advance(11 * time.Second)
+			// 模拟 Hub 已写入会话表，房间锁却迟迟没有交还。断线通知也可能积压。
+			r.mu.Lock()
+			f.sessions.SetOnline(id, false)
+			if !tc.delayDisconnect {
+				r.mu.Unlock()
+				f.clock.Advance(3 * time.Second)
+				f.manager.PresenceChanged(id)
+				r.mu.Lock()
+				tc.offline -= 3 * time.Second
+			}
+			reconnected := f.clock.Advance(tc.offline)
+			f.sessions.SetOnline(id, true)
+			f.clock.Advance(5 * time.Second)
+			f.sessions.SetOnline(id, true) // 在线顶号不得刷新重连时间。
+			r.mu.Unlock()
+
+			f.manager.PresenceChanged(id)
+			snapshot := f.room(t)
+			if tc.late {
+				if snapshot.Phase != api.PhaseFinished || snapshot.Result == nil || snapshot.Result.Cause != "disconnect" || snapshot.Result.Conceder != id {
+					t.Fatalf("逾期重连未结算：%+v", snapshot)
+				}
+				return
+			}
+			want := reconnected.Add(19 * time.Second)
+			if snapshot.Phase != api.PhaseRunning || snapshot.TurnDeadline == nil || !snapshot.TurnDeadline.Equal(want) {
+				t.Fatalf("重连后时限应为 %v，实际 %+v", want, snapshot)
+			}
+			mark := f.sink.window()
+			f.tick(want.Sub(f.clock.Now()) - time.Nanosecond)
+			if f.stateDeliveries(mark, id) != 0 {
+				t.Fatal("重连后的剩余时间被缩短")
+			}
+			f.tick(time.Nanosecond)
+			if f.stateDeliveries(mark, id) != 1 {
+				t.Fatal("重连等待房间锁的时间未计入时限")
+			}
+		})
+	}
+}
+
+func TestLeaveAtDecisionWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		future, prompt, timed bool
+	}{
+		{"current", false, false, false},
+		{"current-prompt", false, true, false},
+		{"future", true, false, false},
+		{"future-prompt", true, true, false},
+		{"timed-current", false, false, true},
+		{"timed-future-prompt", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, 3, `{"mode":"basic"}`)
+			host, leaver := f.players[0].PlayerID, f.players[1].PlayerID
+			next := schedulerWindow{owner: leaver, start: true}
+			if tc.prompt {
+				next = schedulerWindow{owner: host, pending: leaver}
+			}
+			windows := []schedulerWindow{next}
+			if tc.future {
+				windows = []schedulerWindow{{owner: host, start: true}, next}
+			}
+			f.manager.bridge.core = &schedulerCore{windows: windows}
+			if !tc.timed {
+				f.manager.turnTimeout = 0
+			}
+			if _, err := f.manager.Start(f.roomID, host); err != nil {
+				t.Fatal(err)
+			}
+			mark := f.sink.window()
+			snapshot, err := f.manager.Leave(f.roomID, leaver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.future {
+				if snapshot.Phase != api.PhaseRunning || snapshot.TurnPlayer != host {
+					t.Fatalf("未轮到离席者即结算：%+v", snapshot)
+				}
+				f.clock.Advance(defaultDisconnectGrace)
+				f.playStep(t, host)
+				snapshot = f.room(t)
+			}
+			if tc.timed {
+				if snapshot.Phase != api.PhaseRunning || snapshot.TurnPlayer != leaver || snapshot.TurnDeadline != nil {
+					t.Fatalf("未等待离席者的掉线宽限：%+v", snapshot)
+				}
+				f.tick(defaultDisconnectGrace - time.Nanosecond)
+				if f.room(t).Phase != api.PhaseRunning {
+					t.Fatal("宽限未到即结算")
+				}
+				f.tick(time.Nanosecond)
+				snapshot = f.room(t)
+			}
+			if snapshot.Phase != api.PhaseFinished || snapshot.Result == nil || snapshot.Result.Cause != "disconnect" || snapshot.Result.Conceder != leaver {
+				t.Fatalf("离席者未按掉线认输：%+v", snapshot)
+			}
+			terminal := 0
+			for _, msg := range f.sink.forPlayer(mark, host) {
+				if msg.message.Type == api.MsgRoom && msg.message.Room.Phase == api.PhaseFinished {
+					terminal++
+				}
+			}
+			if terminal != 1 {
+				t.Fatalf("终局房间通知 %d 次", terminal)
+			}
+		})
+	}
+}
+
+func TestUntimedDisconnectCanResume(t *testing.T) {
+	f := newFixture(t, 3, `{"mode":"basic"}`)
+	f.manager.turnTimeout = 0
+	if _, err := f.manager.Start(f.roomID, f.players[0].PlayerID); err != nil {
+		t.Fatal(err)
+	}
+	actor := f.turnOwner(t)
+	f.sessions.SetOnline(actor, false)
+	f.manager.PresenceChanged(actor)
+	f.tick(defaultDisconnectGrace + time.Second)
+	if snapshot := f.room(t); snapshot.Phase != api.PhaseRunning || snapshot.TurnPlayer != actor || snapshot.TurnDeadline != nil {
+		t.Fatalf("无计时房误判普通断线：%+v", snapshot)
+	}
+	f.sessions.SetOnline(actor, true)
+	f.manager.PresenceChanged(actor)
+	mark := f.sink.window()
+	f.playStep(t, actor)
+	if f.stateDeliveries(mark, actor) != 1 {
+		t.Fatal("重连后不能继续操作")
+	}
+}
+
 func TestConnectionAndSettlementGateActions(t *testing.T) {
 	f := newTimerFixture(t, 2)
 	actor, action, _ := f.nextAction(t)

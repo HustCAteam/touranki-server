@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -39,7 +40,8 @@ type Store struct {
 	mu       sync.RWMutex
 	byToken  map[string]Session
 	byPlayer map[string]Session
-	online   map[string]bool
+	presence map[string]Presence
+	now      func() time.Time
 
 	// 凭据生成器可注入，便于测试冲突处理。
 	newID    func() string
@@ -48,10 +50,16 @@ type Store struct {
 
 // NewStore 构造空会话表。
 func NewStore() *Store {
+	return NewStoreWithClock(time.Now)
+}
+
+// NewStoreWithClock 让连接登记与房间调度使用同一时钟。
+func NewStoreWithClock(now func() time.Time) *Store {
 	return &Store{
 		byToken:  make(map[string]Session),
 		byPlayer: make(map[string]Session),
-		online:   make(map[string]bool),
+		presence: make(map[string]Presence),
+		now:      now,
 		newID:    randomPlayerID,
 		newToken: func() string { return "tk_" + randomHex(16) },
 	}
@@ -116,22 +124,39 @@ func (s *Store) Lookup(playerID string) (Session, bool) {
 	return found, ok
 }
 
-// SetOnline 记录某玩家的连接状态。
+// Presence 同时保留最近一次上下线的登记时刻；房间可能在重连后才收到断线通知。
+type Presence struct {
+	Online                      bool
+	ConnectedAt, DisconnectedAt time.Time
+}
+
+// SetOnline 只记录实际变化，新连接顶替在线连接不重置上线时间。
 func (s *Store) SetOnline(playerID string, online bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if online {
-		s.online[playerID] = true
+	p := s.presence[playerID]
+	if p.Online == online {
 		return
 	}
-	delete(s.online, playerID)
+	p.Online = online
+	if online {
+		p.ConnectedAt = s.now()
+	} else {
+		p.DisconnectedAt = s.now()
+	}
+	s.presence[playerID] = p
+}
+
+// Presence 在同一把锁下读取连接状态及其变更时间。
+func (s *Store) Presence(playerID string) Presence {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.presence[playerID]
 }
 
 // IsOnline 返回某玩家当前是否有实时连接。
 func (s *Store) IsOnline(playerID string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.online[playerID]
+	return s.Presence(playerID).Online
 }
 
 func randomPlayerID() string { return "p-" + randomHex(6) }

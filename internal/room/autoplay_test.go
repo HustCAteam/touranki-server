@@ -193,8 +193,8 @@ func (c *scriptedCore) actions() []string {
 // newScriptedFixture 用假 Core 建好一个「运行中」的 3 人房间（可控时钟、全员在线已准备）。
 func newScriptedFixture(t *testing.T, core coreEngine) (*Manager, []session.Session, string, *testClock) {
 	t.Helper()
-	sessions := session.NewStore()
 	clock := newTestClock()
+	sessions := session.NewStoreWithClock(clock.Now)
 	counter := 0
 	manager := New(Options{
 		Sessions:       sessions,

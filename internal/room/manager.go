@@ -118,6 +118,7 @@ type room struct {
 	seed       *int64
 
 	members   []member
+	chat      *chatLog
 	gameID    string
 	seq       int64
 	createdAt time.Time
@@ -126,12 +127,12 @@ type room struct {
 	startedAt *time.Time
 	endedAt   *time.Time
 
-	turnNo, generation     uint64
-	cancelBot              func()
-	uncertain              bool
-	deadline, offlineSince time.Time
-	remaining              time.Duration
-	legal                  legalCache
+	turnNo, generation                  uint64
+	cancelBot                           func()
+	uncertain                           bool
+	activeSince, deadline, offlineSince time.Time
+	remaining                           time.Duration
+	legal                               legalCache
 	// result 是 Server 侧的对局结论（认输）。
 	result *api.RoomResult
 	// 终局公开角色；自动决策仅选取行动者自己的视图。
@@ -403,6 +404,12 @@ func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 	if i < 0 {
 		return nil, api.NewError(api.CodeNotInRoom, "你不在该房间内")
 	}
+	now := m.now()
+	leavingActor := playerID == r.actor()
+	if leavingActor && m.turnTimeout > 0 {
+		// 在解除成员关系前结算已登记但尚未通知房间的断线或重连。
+		m.updatePresence(r, now)
+	}
 	r.members = slices.Delete(r.members, i, i+1)
 	delete(m.byPlayer, playerID)
 	nextHost := ""
@@ -424,8 +431,11 @@ func (m *Manager) Leave(roomID, playerID string) (*api.Room, *api.Error) {
 		gameID = m.removeLocked(r, false)
 		return snapshot, nil
 	}
-	m.updatePresence(r, m.now())
-	m.pushRoom(r)
+	if leavingActor && r.phase == api.PhaseFinished {
+		m.pushConcession(r)
+	} else if !m.refreshPresence(r, now) {
+		m.pushRoom(r)
+	}
 	return m.snapshot(r), nil
 }
 
@@ -658,34 +668,40 @@ func (m *Manager) List() []*api.Room {
 //   - string：房间 id。
 //   - bool：玩家不在任何房间时为 false。
 func (m *Manager) RoomOf(playerID string) (string, bool) {
+	r, _ := m.lockMember(playerID)
+	if r == nil {
+		return "", false
+	}
+	defer r.mu.Unlock()
+	return r.id, true
+}
+
+// lockMember 读完成员索引后仍须在房间锁内复核，防止期间离席。成功时调用方释放 r.mu。
+func (m *Manager) lockMember(playerID string) (*room, *member) {
 	m.mu.Lock()
 	r := m.rooms[m.byPlayer[playerID]]
 	m.mu.Unlock()
 	if r == nil || !m.lockLive(r, time.Time{}) {
-		return "", false
+		return nil, nil
 	}
-	defer r.mu.Unlock()
-	if _, ok := r.memberOf(playerID); !ok {
-		return "", false
+	p, ok := r.memberOf(playerID)
+	if !ok || p.bot {
+		r.mu.Unlock()
+		return nil, nil
 	}
-	return r.id, true
+	return r, p
 }
 
 // PresenceChanged 在玩家上下线后广播房间快照。
 //
 // 注意事项：由 WebSocket hub 在连接建立 / 断开时调用；玩家不在房间时静默返回。
 func (m *Manager) PresenceChanged(playerID string) {
-	m.mu.Lock()
-	created := m.rooms[m.byPlayer[playerID]]
-	m.mu.Unlock()
-	if created == nil || !m.lockLive(created, time.Time{}) {
+	created, _ := m.lockMember(playerID)
+	if created == nil {
 		return
 	}
 	defer created.mu.Unlock()
-	if _, ok := created.memberOf(playerID); ok {
-		if playerID == created.actor() && m.updatePresence(created, m.now()) && created.phase == api.PhaseFinished {
-			return
-		}
+	if playerID != created.actor() || !m.refreshPresence(created, m.now()) {
 		m.pushRoom(created)
 	}
 }
@@ -829,7 +845,7 @@ func (created *room) seatOf(playerID string) (int, bool) {
 	return 0, false
 }
 
-// responseMessage 构造一条对某次 action 的应答。
+// responseMessage 构造一条对某次 action 或 chat 的应答。
 func responseMessage(requestID string, ok bool, apiErr *api.Error) api.ServerMessage {
 	accepted := ok
 	return api.ServerMessage{Type: api.MsgResponse, RequestID: requestID, OK: &accepted, Error: apiErr}
@@ -877,14 +893,14 @@ func (m *Manager) concede(created *room, playerID, cause string) {
 		return
 	}
 	defer created.mu.Unlock()
-	m.concedeLocked(created, playerID, cause, m.now())
-}
-
-func (m *Manager) concedeLocked(created *room, playerID, cause string, now time.Time) {
 	if created.result != nil || created.phase != api.PhaseRunning {
 		return
 	}
-	created.concede(playerID, cause, now)
+	created.concede(playerID, cause, m.now())
+	m.pushConcession(created)
+}
+
+func (m *Manager) pushConcession(created *room) {
 	m.pushRoom(created)
 	if created.lastOutcome.ok {
 		final := created.lastOutcome
@@ -893,7 +909,7 @@ func (m *Manager) concedeLocked(created *room, playerID, cause string, now time.
 		m.pushOutcome(created, final)
 	}
 	m.logger.Info("room conceded",
-		zap.String("room_id", created.id), zap.String("player_id", playerID), zap.String("cause", cause))
+		zap.String("room_id", created.id), zap.String("player_id", created.result.Conceder), zap.String("cause", created.result.Cause))
 }
 
 // memberOf 返回成员指针（可直接改字段）；调用方必须持有 created.mu。

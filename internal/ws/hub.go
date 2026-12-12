@@ -51,6 +51,8 @@ type Rooms interface {
 	Sync(ctx context.Context, roomID, playerID string, sinceSeq *int64, reply func(api.ServerMessage) bool) *api.Error
 	// Action 先经 reply 回应原连接，再分发状态。未能路由的错误交由 Hub 回应。
 	Action(ctx context.Context, roomID, playerID, requestID string, action json.RawMessage, reply func(api.ServerMessage) bool) *api.Error
+	// Chat 校验当前房间并处理发言或历史补齐，回执与历史仅走原连接。
+	Chat(ctx context.Context, playerID string, msg api.ClientMessage, reply func(api.ServerMessage) bool) *api.Error
 	// RoomOf 返回玩家当前所在的房间。
 	RoomOf(playerID string) (string, bool)
 	// PresenceChanged 通知某玩家的在线状态发生变化，由管理器广播最新的房间快照。
@@ -430,6 +432,10 @@ func (h *Hub) roomOf(playerID string) (string, bool) {
 func (h *Hub) handleMessage(c *conn, data []byte) bool {
 	var msg api.ClientMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
+		if _, badType := err.(*json.UnmarshalTypeError); badType && (msg.Type == api.MsgChat || msg.Type == api.MsgChatSync) {
+			c.replyError(msg.RequestID, api.NewError(api.CodeBadMessage, "公屏消息字段类型错误"))
+			return true
+		}
 		h.logger.Debug("消息不是合法 JSON", zap.String("player_id", c.playerID), zap.Error(err))
 		c.terminate(api.CloseBadMessage, "消息不是合法的 JSON")
 		return false
@@ -446,6 +452,12 @@ func (h *Hub) handleMessage(c *conn, data []byte) bool {
 			c.replyError(msg.RequestID, h.rooms.Action(c.ctx, roomID, c.playerID, msg.RequestID, msg.Action, c.send))
 		} else {
 			c.replyError(msg.RequestID, h.rooms.Sync(c.ctx, roomID, c.playerID, msg.SinceSeq, c.send))
+		}
+	case api.MsgChat, api.MsgChatSync:
+		if h.rooms == nil {
+			c.replyError(msg.RequestID, api.NewError(api.CodeNotInRoom, "尚未加入任何房间"))
+		} else {
+			c.replyError(msg.RequestID, h.rooms.Chat(c.ctx, c.playerID, msg, c.send))
 		}
 	case api.MsgPing:
 		// docs/server.md：pong 原样回显 ts。
@@ -476,7 +488,17 @@ func (c *conn) send(msg api.ServerMessage) bool {
 	if c.ctx.Err() != nil {
 		return false
 	}
-	payload, err := json.Marshal(msg)
+	var payload []byte
+	var err error
+	if msg.Type == api.MsgChat {
+		// 公屏严格只发送白名单字段，不携带 state 必需的 private / pending（即使为 null）。
+		payload, err = json.Marshal(struct {
+			Type string `json:"type"`
+			*api.ChatBatch
+		}{msg.Type, msg.ChatBatch})
+	} else {
+		payload, err = json.Marshal(msg)
+	}
 	if err != nil {
 		c.hub.logger.Error("消息序列化失败", zap.String("player_id", c.playerID), zap.String("msg_type", msg.Type), zap.Error(err))
 		return false

@@ -62,6 +62,7 @@ func (m *Manager) removeLocked(r *room, expired bool) string {
 	gameID := r.gameID
 	r.gameID = ""
 	r.members = nil
+	r.chat = nil
 	r.lastOutcome = outcome{}
 	r.legal = legalCache{}
 	r.deadline, r.offlineSince = time.Time{}, time.Time{}

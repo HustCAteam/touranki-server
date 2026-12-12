@@ -100,10 +100,7 @@ func (m *Manager) commit(r *room, result outcome, first bool, timeout string) {
 	r.lastOutcome = result
 	r.lastOutcome.events = nil
 	r.deadline, r.offlineSince, r.remaining = time.Time{}, time.Time{}, 0
-	if actor := r.actor(); actor != "" && !r.isBot(actor) && m.turnTimeout > 0 {
-		r.deadline = now.Add(m.turnTimeout)
-		m.updatePresence(r, now)
-	}
+	m.updatePresence(r, now)
 	if first {
 		m.pushRoom(r)
 	}
@@ -119,32 +116,79 @@ func (r *room) concede(playerID, cause string, now time.Time) {
 	r.result = &api.RoomResult{Reason: "conceded", Cause: cause, Conceder: playerID, At: now}
 }
 
-// 断线时不消耗剩余时限，也不允许重复断线刷新整段时限。
-func (m *Manager) updatePresence(r *room, now time.Time) bool {
-	actor := r.actor()
-	if actor == "" || r.isBot(actor) || m.turnTimeout <= 0 {
+// commit 自己发布本步的事件与终局；独立的连接变化只在这里发布一次。
+func (m *Manager) refreshPresence(r *room, now time.Time) bool {
+	if !m.updatePresence(r, now) {
 		return false
 	}
-	_, seated := r.memberOf(actor)
-	online := seated && (m.sessions == nil || m.sessions.IsOnline(actor))
-	if !r.offlineSince.IsZero() {
-		if !now.Before(r.offlineSince.Add(m.disconnectGrace)) {
-			m.concedeLocked(r, actor, "disconnect", now)
+	if r.phase == api.PhaseFinished {
+		m.pushConcession(r)
+	} else {
+		m.pushRoom(r)
+	}
+	return true
+}
+
+// 房间锁只决定处理顺序；暂停和恢复以 Hub 在会话表登记的时刻为准。
+func (m *Manager) updatePresence(r *room, now time.Time) bool {
+	actor := r.actor()
+	if actor == "" {
+		return false
+	}
+	p, seated := r.memberOf(actor)
+	if seated && p.bot {
+		return false
+	}
+	if m.turnTimeout == 0 {
+		// 关掉计时后，普通断线仍可重连；主动离席则不可能再回答该席的询问。
+		if !seated {
+			r.concede(actor, "disconnect", now)
 			return true
 		}
+		return false
+	}
+	if r.deadline.IsZero() && r.offlineSince.IsZero() {
+		r.activeSince = now
+		r.deadline = now.Add(m.turnTimeout)
+	}
+	offlineAt, until := now, now
+	online := false
+	if seated {
+		if m.sessions == nil {
+			return false
+		}
+		presence := m.sessions.Presence(actor)
+		offlineAt = presence.DisconnectedAt
+		online = presence.Online
 		if online {
-			r.offlineSince = time.Time{}
-			r.deadline = now.Add(r.remaining)
-			r.remaining = 0
-			return true
+			until = presence.ConnectedAt
+			// 同时积压了断线和重连通知时，补算本窗口内尚未处理的暂停。
+			if r.offlineSince.IsZero() && !until.After(r.activeSince) {
+				return false
+			}
 		}
-	} else if !online {
-		r.offlineSince = now
-		r.remaining = max(0, r.deadline.Sub(now))
+	}
+	paused := r.offlineSince.IsZero()
+	if paused {
+		if offlineAt.Before(r.activeSince) {
+			offlineAt = r.activeSince
+		}
+		r.offlineSince = offlineAt
+		r.remaining = max(0, r.deadline.Sub(offlineAt))
 		r.deadline = time.Time{}
+	}
+	if !until.Before(r.offlineSince.Add(m.disconnectGrace)) {
+		r.concede(actor, "disconnect", now)
 		return true
 	}
-	return false
+	if online {
+		r.offlineSince = time.Time{}
+		r.activeSince = until
+		r.deadline = until.Add(r.remaining)
+		r.remaining = 0
+		return true
+	}
+	return paused
 }
 
 func (m *Manager) tickRoom(r *room, now time.Time) {
@@ -163,10 +207,7 @@ func (m *Manager) tickRoom(r *room, now time.Time) {
 		m.scheduleBot(r)
 		return
 	}
-	if m.updatePresence(r, now) {
-		if r.phase == api.PhaseRunning {
-			m.pushRoom(r)
-		}
+	if m.refreshPresence(r, now) {
 		return
 	}
 	if r.deadline.IsZero() || now.Before(r.deadline) {
@@ -189,10 +230,7 @@ func (m *Manager) automate(r *room, w decisionWindow, mode core.AutomationMode) 
 		if !m.current(r, w) {
 			return
 		}
-		if mode == core.Conservative && m.updatePresence(r, m.now()) {
-			if r.phase == api.PhaseRunning {
-				m.pushRoom(r)
-			}
+		if mode == core.Conservative && m.refreshPresence(r, m.now()) {
 			return
 		}
 		if !m.applyLocked(context.Background(), r, w.actor, m.newID("c"), raw, nil) {
@@ -205,7 +243,8 @@ func (m *Manager) automate(r *room, w decisionWindow, mode core.AutomationMode) 
 	// 失败不忙等、不记罚。bot 等待后续 Tick；真人顺延操作时限。
 	r.legal = legalCache{}
 	if mode == core.Conservative {
-		r.deadline = m.now().Add(m.turnTimeout)
+		r.activeSince = m.now()
+		r.deadline = r.activeSince.Add(m.turnTimeout)
 		m.pushRoom(r)
 	}
 }
@@ -251,7 +290,8 @@ func (m *Manager) reconcile(r *room) {
 	}
 	r.uncertain = false
 	if !r.deadline.IsZero() {
-		r.deadline = m.now().Add(m.turnTimeout)
+		r.activeSince = m.now()
+		r.deadline = r.activeSince.Add(m.turnTimeout)
 		m.pushRoom(r)
 	}
 }

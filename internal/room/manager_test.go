@@ -134,10 +134,10 @@ func (f *fixture) stateDeliveries(mark int, playerID string) int {
 
 func newFixture(t *testing.T, playerCount int, ruleset string) *fixture {
 	t.Helper()
-	sessions := session.NewStore()
+	clock := newTestClock()
+	sessions := session.NewStoreWithClock(clock.Now)
 	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
 	counter := 0
-	clock := newTestClock()
 	manager := New(Options{
 		Sessions: sessions,
 		Core:     engine,
@@ -680,10 +680,9 @@ func TestReadyGatesStart(t *testing.T) {
 // newTimerFixture 构造一个 30 秒回合时限的房间夹具（可控时钟、全员在线、全员已准备）。
 func newTimerFixture(t *testing.T, strikes int) *fixture {
 	t.Helper()
-	t.Helper()
-	sessions := session.NewStore()
-	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
 	clock := newTestClock()
+	sessions := session.NewStoreWithClock(clock.Now)
+	engine := tourankicore.New(tourankicore.Options{Logger: zap.NewNop()})
 	counter := 0
 	manager := New(Options{
 		Sessions:       sessions,

@@ -182,9 +182,26 @@ type ClientMessage struct {
 	Type      string          `json:"type"`
 	Token     string          `json:"token,omitempty"`
 	RequestID string          `json:"request_id,omitempty"`
+	RoomID    string          `json:"room_id,omitempty"`
+	Text      string          `json:"text,omitempty"`
 	Action    json.RawMessage `json:"action,omitempty"`
 	SinceSeq  *int64          `json:"since_seq,omitempty"`
 	TS        json.RawMessage `json:"ts,omitempty"`
+}
+
+// ChatMessage 是房间公屏的一条纯文本消息，序号独立于对局 seq。
+type ChatMessage struct {
+	ID       int64     `json:"id"`
+	PlayerID string    `json:"player_id"`
+	Name     string    `json:"name"`
+	Text     string    `json:"text"`
+	SentAt   time.Time `json:"sent_at"`
+}
+
+// ChatBatch 是实时公屏推送和主动补齐共用的载荷。
+type ChatBatch struct {
+	RoomID   string        `json:"room_id"`
+	Messages []ChatMessage `json:"messages"`
 }
 
 // ServerMessage 是服务端 → 客户端的 WebSocket 消息（docs/server.md）。
@@ -214,6 +231,9 @@ type ServerMessage struct {
 	// events
 	Events json.RawMessage `json:"events,omitempty"`
 
+	// chat
+	*ChatBatch
+
 	// response / error
 	RequestID string `json:"request_id,omitempty"`
 	OK        *bool  `json:"ok,omitempty"`
@@ -229,6 +249,7 @@ const (
 	MsgRoom     = "room"
 	MsgState    = "state"
 	MsgEvents   = "events"
+	MsgChat     = "chat" // 双向：客户端发言，服务端推送消息或补齐历史。
 	MsgResponse = "response"
 	MsgPong     = "pong"
 	MsgError    = "error"
@@ -236,10 +257,11 @@ const (
 
 // 客户端 → 服务端的消息类型（docs/server.md）。
 const (
-	MsgAuth   = "auth"
-	MsgAction = "action"
-	MsgSync   = "sync"
-	MsgPing   = "ping"
+	MsgAuth     = "auth"
+	MsgAction   = "action"
+	MsgSync     = "sync"
+	MsgChatSync = "chat_sync"
+	MsgPing     = "ping"
 )
 
 // WebSocket 关闭码（docs/server.md）。

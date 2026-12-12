@@ -242,7 +242,14 @@ func TestLastHumanLeaveRetiresRoomButDisconnectDoesNot(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			f := lifecycleFixture(t, phase)
 			m, host := f.manager, f.players[0].PlayerID
-			for _, player := range f.players[1:] {
+			if phase == api.PhaseRunning {
+				// 保留行动者，避免主动离席触发无计时房的掉线认输。
+				host = f.turnOwner(t)
+			}
+			for _, player := range f.players {
+				if player.PlayerID == host {
+					continue
+				}
 				if _, err := m.Leave(f.roomID, player.PlayerID); err != nil {
 					t.Fatal(err)
 				}

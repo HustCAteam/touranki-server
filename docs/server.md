@@ -183,7 +183,7 @@ Authorization: Bearer <token>
 | `POST` | `/api/v1/rooms/{id}/leave` | 原子解除成员关系；离席后同一会话可创建／加入别的房间 |
 | `POST` | `/api/v1/rooms/{id}/start` | 房主开始对局 |
 | `GET` | `/api/v1/rooms/{id}/state?since_seq=N` | 仅当前成员可查，返回房间快照和本人视图；游标可省略 |
-| `WS` | `/api/v1/ws` | 实时状态与动作通道 |
+| `WS` | `/api/v1/ws` | 实时状态、动作与房间公屏 |
 
 ### 建房与种子
 
@@ -223,6 +223,8 @@ Authorization: Bearer <token>
 | `auth` | `token` | 鉴权并自动订阅所在房间 |
 | `action` | `request_id`, `action` | 提交本人的玩家动作 |
 | `sync` | `since_seq?` | 获取全量状态；有游标时补齐较新的可见事件 |
+| `chat` | `room_id`, `request_id`, `text` | 向当前房间公屏发言 |
+| `chat_sync` | `room_id` | 仅为本连接补齐最近 80 条公屏消息 |
 | `ping` | `ts?` | 心跳 |
 
 服务端消息：
@@ -233,7 +235,8 @@ Authorization: Bearer <token>
 | `room` | 房间整体快照 |
 | `state` | 当前玩家可见的状态、私有数据、询问和合法动作；实时动作附带同序号的 `events`，与状态原子发送 |
 | `events` | `sync` 回补的可见历史增量，仅用于日志，不是实时演出帧 |
-| `response` | 动作回执，含 `request_id`、`ok`，失败时带 `error` |
+| `chat` | `room_id` 和按 `id` 升序的 `messages`，实时推送每次一条 |
+| `response` | 动作或公屏发言回执，含 `request_id`、`ok`，失败时带 `error` |
 | `error` | 请求路由或同步错误，有 `request_id` 时原样带回 |
 | `pong` | 心跳回应，原样回显 `ts` |
 
@@ -250,6 +253,27 @@ Authorization: Bearer <token>
 `GET /api/v1/rooms/{id}/state` 和 WebSocket `sync` 均返回当前完整视图。省略 `since_seq` 时只要快照，不补历史；指定时按原顺序补齐所有 `seq > since_seq` 的可见事件。`0` 不含序号 0，`-1` 包含序号 0。HTTP 游标须为单个十进制 `int64`，空值、重复、溢出或查询串转义错误返回 `400 BAD_MESSAGE`。
 
 REST 将增量放在 `data.events`。WebSocket 先发 `state`，有可见增量再单独发 `events`，两者之间不会插入更新的房间推送。实时动作的事件则随同一次 `state` 发送，不重复旧事件。**同一 `seq` 可有多条事件**，应处理完整批次后再推进游标，不要按 `seq` 只留一条。
+
+### 房间公屏
+
+待席、对局中和终局仍在房间内的真人都能发言，不要求准备或轮到本人。服务端通过鉴权会话确定发言人和当前房间，校验两种请求的 `room_id`；离席或换房后，旧房请求返回 `NOT_IN_ROOM`，不会转发到新房。
+
+```json
+{ "type": "chat", "room_id": "r-1", "request_id": "c-1", "text": "  大家好！  " }
+```
+
+发言成功时先向原连接发 `response`（`request_id: "c-1"`、`ok: true`），再向本房间在线成员（含本人）推送：
+
+```json
+{ "type": "chat", "room_id": "r-1", "messages": [
+  { "id": 1, "player_id": "p-1", "name": "玩家一", "text": "大家好！", "sent_at": "2026-12-12T08:00:00Z" }
+] }
+```
+
+- 发言需要非空 `request_id`。纯文本去除两端空白后为 1～200 个 Unicode 码点，不允许内嵌换行、控制字符、双向排版控制符、零宽空格或 BOM。客户端按纯文本展示，不能作为 HTML 解析。
+- 同一玩家在本房间每 5 秒最多成功发言 5 次；重连不重置。文本不合法或限流会收到 `response`（`ok: false`，`BAD_MESSAGE` 或 `RATE_LIMITED`），路由和字段类型错误使用 `error`，均带中文原因和可用的 `request_id`。失败不广播、不占消息编号。
+- `id` 从 1 递增，不随开局或终局重置；`sent_at` 是服务端 RFC 3339 时间。加入或重连后发送 `{"type":"chat_sync","room_id":"r-1"}`，只有请求连接收到同格式 `chat`，最多最近 80 条，无历史时 `messages: []`。鉴权、入房及对局 `sync` 均不主动下发历史；客户端按房间和 `id` 合并去重。
+- 公屏不进入大厅、REST、对局状态或事件，不影响对局 `seq`、可执行动作、回合时限及房间期限。历史仅存于房间内存，房间回收时一起清除。
 
 ### 连接关闭
 
@@ -277,6 +301,7 @@ Core 的广播响应包含多个玩家视图；Server 必须在发送前拆分�
 
 房间的 `turn_player` 指**当前行动者**：有询问时为回答者，否则是回合拥有者。每次成功推进后重新确定行动者。启用真人计时且行动者为在线真人时，`turn_deadline` 给出本次行动截止时间（RFC 3339）；断线冻结剩余时长并隐藏该字段，宽限内重连恢复剩余时长，不重新发满时限。宽限耗尽按掉线认输。
 
+- **断线与离席**：按实际登记的上下线时间计算宽限，截止前重连不因房间排队误判，截止时或之后重连按掉线认输。开启真人计时时，主动离席仍按原宽限处理。关闭计时时，单纯掉线可以重连；已主动离席者不能回到进行中的房间，轮到其行动或回答询问时按掉线认输。
 - **Bot** 只根据本席可见的信息、记忆和合法动作逐步决策，按自身胜利目标行动，不记真人超时次数。
 - **真人超时** 使用独立的保守策略，能安全跳过则跳过，保命询问优先自救。枚举失败、没有合法动作或候选全部被拒绝均不记罚。
 - 成功托管按操作前的回合归属计罚。每个自己的回合最多一次，额外回合独立计数；开局询问和他人回合的询问不计罚。本人成功操作后清零，连续达到 `TOURANKI_TIMEOUT_STRIKES` 次则认输。
@@ -284,7 +309,7 @@ Core 的广播响应包含多个玩家视图；Server 必须在发送前拆分�
 
 ## v1 兼容与迁移
 
-`frontend_protocol` 和 `core_protocol` 仍为 `1`。REST 路径与方法、WebSocket 消息类型、三种 `phase`、`response` → `state` 和 `sync` → `state` + 可选 `events` 的次序不变。`legal_actions`、`pending`、`attack_all` 和 `seed` 保持原类型；房间快照新增 `expires_at`、`seeded`，新增关闭码 `4009`。
+`frontend_protocol` 和 `core_protocol` 仍为 `1`。WebSocket 新增 `chat` 和 `chat_sync`；REST 路径与方法、三种 `phase`、动作 `response` → `state` 和 `sync` → `state` + 可选 `events` 的次序不变。`legal_actions`、`pending`、`attack_all` 和 `seed` 保持原类型；房间快照新增 `expires_at`、`seeded`，新增关闭码 `4009`。
 
 - **配套更新 Web**：旧版即便输入框为空也会提交数值种子，服务端无法与手填写入区分，仍按可预测局处理。新版留空应省略 `seed`，不要依赖 `game_created.data.seed` 复盘。
 - **按版本回放**：角色抽样修复会改变同一种子在旧剧本中的发牌，旧回放使用原 Core。运行中的旧对局不跨版本热载；攻击结算从一次触发布尔值改为按实际命中人数计数，这不是新增网络字段。

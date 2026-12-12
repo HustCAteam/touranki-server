@@ -125,8 +125,8 @@ func (c *pendingCore) pendingLocked() json.RawMessage {
 func newLegalFixture(t *testing.T, core coreEngine) (*Manager, *captureSink, []session.Session, string) {
 	t.Helper()
 
-	sessions := session.NewStore()
 	clock := newTestClock()
+	sessions := session.NewStoreWithClock(clock.Now)
 	counter := 0
 	manager := New(Options{
 		Sessions: sessions,

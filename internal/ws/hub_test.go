@@ -44,6 +44,7 @@ type fakeRooms struct {
 	events    json.RawMessage
 	stateErr  *api.Error
 	actionErr *api.Error
+	chatErr   *api.Error
 
 	presence []string
 	actions  []actionCall
@@ -89,6 +90,12 @@ func (f *fakeRooms) Action(ctx context.Context, roomID, playerID, requestID stri
 	reply(api.ServerMessage{Type: api.MsgResponse, RequestID: requestID, OK: &ok})
 	f.hub.Deliver(playerID, api.ServerMessage{Type: api.MsgState, Seq: &f.state.Seq, State: f.state.State})
 	return nil
+}
+
+func (f *fakeRooms) Chat(context.Context, string, api.ClientMessage, func(api.ServerMessage) bool) *api.Error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chatErr
 }
 
 func (f *fakeRooms) PresenceChanged(playerID string) {
@@ -665,11 +672,13 @@ func TestRoomRoutingErrorsReachRequesterOnce(t *testing.T) {
 	h.rooms.mu.Lock()
 	h.rooms.actionErr = api.NewError(api.CodeNotInRoom, "已离开")
 	h.rooms.stateErr = api.NewError(api.CodeRoomNotFound, "房间不存在")
+	h.rooms.chatErr = api.NewError(api.CodeNotInRoom, "已离开")
 	h.rooms.mu.Unlock()
 	client.sendRaw(t, `{"type":"action","request_id":"a1","action":{"type":"pass"}}`)
 	client.sendRaw(t, `{"type":"sync","request_id":"s1"}`)
+	client.sendRaw(t, `{"type":"chat","room_id":"r-1","request_id":"c1","text":"你好"}`)
 	client.send(t, api.ClientMessage{Type: api.MsgPing})
-	for _, want := range []struct{ id, code string }{{"a1", api.CodeNotInRoom}, {"s1", api.CodeRoomNotFound}} {
+	for _, want := range []struct{ id, code string }{{"a1", api.CodeNotInRoom}, {"s1", api.CodeRoomNotFound}, {"c1", api.CodeNotInRoom}} {
 		got := client.expect(t, api.MsgError)
 		if got.msg.RequestID != want.id || got.msg.Error == nil || got.msg.Error.Code != want.code {
 			t.Fatalf("应按原 request_id 返回路由错误，实际: %s", got.raw)
